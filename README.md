@@ -65,3 +65,16 @@ To build Pod from source, run tests, or change the documentation, see [CONTRIBUT
 ## License
 
 Pod is licensed under the [Apache License 2.0](LICENSE).
+
+## Vector search (experimental)
+`io.github.linkedfactory.core.rdf4j.vector` contains an embedded, in-process nearest-neighbor
+vector index (`JVectorIndex`, built on [JVector](https://github.com/jbellis/jvector)) and the
+`VectorSearchService`/`VectorSearchBackend` contracts a future vector backend would implement.
+
+This module is **not yet wired into `FtsSail` or any SPARQL vocabulary** -- there is no
+`SERVICE <vec:...>` syntax yet, and indexing/querying only happens through direct Java calls
+(`VectorSearchService.upsert`/`commit`, `VectorSearchBackend.search`). It exists so the indexing
+and search behavior, and its performance at scale, can be measured and reviewed before any SPARQL
+integration is designed. See [`docs/modules/development/pages/vector-backends.md`](docs/modules/development/pages/vector-backends.md)
+for how to run the repeatable benchmark and what it found, including a real scaling limitation in
+bulk removal that should be read before relying on this module for anything beyond load/search.
