@@ -16,6 +16,7 @@
 		<iceberg.version>1.12.0</iceberg.version>
 		<lwjgl.version>3.3.3</lwjgl.version>
 		<lucene.version>10.4.0</lucene.version>
+		<jvector.version>4.0.2</jvector.version>
 	</properties>
 
 	<dependencies>
@@ -218,6 +219,11 @@
 			<version>${lucene.version}</version>
 			<scope>provided</scope>
 		</dependency>
+		<dependency>
+			<groupId>io.github.jbellis</groupId>
+			<artifactId>jvector</artifactId>
+			<version>${jvector.version}</version>
+		</dependency>
 	</dependencies>
 
 	<build>
@@ -285,6 +291,13 @@
 						</configuration>
 					</execution>
 				</executions>
+			</plugin>
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-surefire-plugin</artifactId>
+				<configuration>
+					<argLine>--enable-native-access=ALL-UNNAMED --add-modules=jdk.incubator.vector</argLine>
+				</configuration>
 			</plugin>
 		</plugins>
 	</build>
