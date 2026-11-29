@@ -367,6 +367,44 @@ public class KvinLevelDbTest extends KvinTestBase {
 	}
 
 	@Test
+	public void testIdsAboveTheThreeByteVarintRangeSurviveReopening() {
+		// 67823 is the largest ID with a 3-byte encoding
+		int items = 67830;
+		List<KvinTuple> tuples = new ArrayList<>();
+		for (int i = 0; i < items; i++) {
+			tuples.add(new KvinTuple(Kvin.DEFAULT_CONTEXT, itemUri(i), valueProperty, 1, 0, i));
+		}
+		store.put(tuples);
+		recreateStore();
+
+		KvinLevelDb levelDb = (KvinLevelDb) store;
+		assertEquals(items + 1, levelDb.getOwnIdStore().nextId(EntryType.SubjectToId));
+		URI newItem = URIs.createURI("item:new");
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, newItem, valueProperty, 2, 0, -1));
+		for (int i : new int[]{0, 67822, 67823, items - 1}) {
+			List<KvinTuple> values = store.fetch(itemUri(i), valueProperty, Kvin.DEFAULT_CONTEXT, 0).toList();
+			assertEquals("Values of item " + i, List.of(i), values.stream().map(t -> t.value).toList());
+		}
+		assertEquals(List.of(-1), store.fetch(newItem, valueProperty, Kvin.DEFAULT_CONTEXT, 0).toList()
+				.stream().map(t -> t.value).toList());
+	}
+
+	@Test
+	public void testFetchWithIntervalAndRealTimestamps() {
+		long start = 1_700_000_000_000L;
+		List<KvinTuple> tuples = new ArrayList<>();
+		for (int i = 0; i < 10; i++) {
+			tuples.add(new KvinTuple(Kvin.DEFAULT_CONTEXT, itemUri(0), valueProperty, start + i * 1000L, 0, i));
+		}
+		store.put(tuples);
+
+		// one value for each interval of two seconds
+		List<Long> times = store.fetch(itemUri(0), valueProperty, Kvin.DEFAULT_CONTEXT, start + 9000, start, 0,
+				2000, null).toList().stream().map(t -> t.time).toList();
+		assertEquals(5, times.size());
+	}
+
+	@Test
 	public void testOpenStoreWithOtherFormatVersionFails() throws IOException {
 		store.close();
 		try (DB ids = factory.open(new File(storeDirectory, "ids"), new Options())) {

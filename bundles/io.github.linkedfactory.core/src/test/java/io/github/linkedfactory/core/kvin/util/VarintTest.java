@@ -56,6 +56,34 @@ public class VarintTest {
 	}
 
 	@Test
+	public void testPositionalWritersMatchTheBufferEncoding() {
+		long[] lengths = {0, 240, 241, 2287, 2288, 67823, 67824, 100000, 16777215, 16777216 + 67824,
+				4294967295L, 1099511627775L, 281474976710655L, 72057594037927935L, 72057594037927935L + 1,
+				Long.MAX_VALUE};
+		for (long value : lengths) {
+			ByteBuffer expected = ByteBuffer.allocate(Varint.MAX_BYTES);
+			Varint.writeUnsigned(expected, value);
+			byte[] expectedBytes = java.util.Arrays.copyOf(expected.array(), expected.position());
+
+			byte[] array = new byte[2 + expectedBytes.length];
+			Varint.writeUnsigned(array, 2, value);
+			assertArrayEquals("Array encoding of " + value, expectedBytes,
+					java.util.Arrays.copyOfRange(array, 2, array.length));
+			assertEquals(value, Varint.readUnsigned(ByteBuffer.wrap(array), 2));
+
+			ByteBuffer inverted = ByteBuffer.allocate(Varint.MAX_BYTES);
+			Varint.writeUnsignedInverted(inverted, value);
+			ByteBuffer positional = ByteBuffer.allocate(2 + Varint.MAX_BYTES);
+			Varint.writeUnsignedInverted(positional, 2, value);
+			assertArrayEquals("Inverted positional encoding of " + value,
+					java.util.Arrays.copyOf(inverted.array(), inverted.position()),
+					java.util.Arrays.copyOfRange(positional.array(), 2, 2 + inverted.position()));
+			positional.position(2);
+			assertEquals(value, Varint.readUnsignedInverted(positional));
+		}
+	}
+
+	@Test
 	public void testVarintList() {
 		ByteBuffer bb = ByteBuffer.allocate(2 + 4 * Long.BYTES);
 		for (int i = 0; i < values.length - 4; i++) {

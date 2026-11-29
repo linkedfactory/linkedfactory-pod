@@ -157,7 +157,8 @@ public final class Varint {
 		} else {
 			int bytes = descriptor(value) + 1;
 			bb.put(pos, (byte) ~(250 + (bytes - 3)));
-			writeSignificantBitsInverted(bb, pos, value, bytes);
+			// the significant bytes follow the length byte
+			writeSignificantBitsInverted(bb, pos + 1, value, bytes);
 		}
 	}
 
@@ -183,7 +184,8 @@ public final class Varint {
 		} else {
 			int bytes = descriptor(value) + 1;
 			b[pos] = (byte) (250 + (bytes - 3));
-			writeSignificantBits(b, pos, value, bytes);
+			// the significant bytes follow the length byte
+			writeSignificantBits(b, pos + 1, value, bytes);
 		}
 	}
 
