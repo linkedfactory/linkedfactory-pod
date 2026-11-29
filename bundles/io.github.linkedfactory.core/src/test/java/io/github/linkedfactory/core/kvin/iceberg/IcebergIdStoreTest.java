@@ -161,7 +161,7 @@ public class IcebergIdStoreTest {
 	private static List<org.apache.iceberg.DataFile> dataFiles(org.apache.iceberg.Table table) throws Exception {
 		table.refresh();
 		List<org.apache.iceberg.DataFile> files = new ArrayList<>();
-		try (var tasks = table.newScan().planFiles()) {
+		try (var tasks = table.newScan().includeColumnStats().planFiles()) {
 			tasks.forEach(task -> files.add(task.file().copy()));
 		}
 		return files;
@@ -229,6 +229,52 @@ public class IcebergIdStoreTest {
 		assertEquals(List.of(1L, 2L, 3L, 4L), ids(table, files.get(0)));
 		assertEquals(table.sortOrder().orderId(), (int) files.get(0).sortOrderId());
 		assertResolves(uris);
+
+		store.close();
+		store = new IcebergIdStore(directory.toString());
+		// the largest ID is the upper bound of the merged file
+		assertEquals(5, store.getId(URIs.createURI("urn:ids:after-merge"), IdKind.ITEM, true));
+	}
+
+	@Test
+	public void continuesAfterTheUpperBoundsOfTheManifestsWhenReopened() throws Exception {
+		flushOneItemEach("bounds", 3);
+		store.close();
+
+		for (org.apache.iceberg.DataFile file : dataFiles(table("items"))) {
+			assertNotNull(file.upperBounds().get(1));
+		}
+		store = new IcebergIdStore(directory.toString());
+		assertEquals(4, store.getId(URIs.createURI("urn:ids:bounds:next"), IdKind.ITEM, true));
+	}
+
+	@Test
+	public void readsTheIdsOfFilesWithoutColumnMetrics() throws Exception {
+		assertEquals(1, store.getId(URIs.createURI("urn:ids:metrics:first"), IdKind.ITEM, true));
+		store.flush();
+
+		// another process appends a file without column metrics after the store calculated the next ID
+		var table = table("items");
+		String path = directory.resolve("iceberg-ids/data/" + UUID.randomUUID() + ".parquet").toString();
+		var appender = org.apache.iceberg.parquet.Parquet.write(table.io().newOutputFile(path)).forTable(table)
+				.metricsConfig(org.apache.iceberg.MetricsConfig.fromProperties(
+						Map.of(org.apache.iceberg.TableProperties.DEFAULT_WRITE_METRICS_MODE, "none")))
+				.createWriterFunc(message -> org.apache.iceberg.data.parquet.GenericParquetWriter.create(table.schema(), message))
+				.<org.apache.iceberg.data.Record>build();
+		var writer = new org.apache.iceberg.io.DataWriter<>(appender, org.apache.iceberg.FileFormat.PARQUET, path,
+				table.spec(), null, null);
+		try (writer) {
+			for (long id : new long[]{9, 5}) {
+				var row = org.apache.iceberg.data.GenericRecord.create(table.schema());
+				row.set(0, id);
+				row.set(1, "urn:ids:metrics:" + id);
+				writer.write(row);
+			}
+		}
+		assertNull(writer.toDataFile().upperBounds().get(1));
+		table.newAppend().appendFile(writer.toDataFile()).commit();
+
+		assertEquals(10, store.getId(URIs.createURI("urn:ids:metrics:next"), IdKind.ITEM, true));
 	}
 
 	@Test

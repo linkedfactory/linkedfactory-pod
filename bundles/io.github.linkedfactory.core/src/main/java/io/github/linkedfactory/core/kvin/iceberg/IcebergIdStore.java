@@ -30,6 +30,7 @@ import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.PropertyUtil;
 import org.apache.parquet.column.ParquetProperties;
@@ -38,6 +39,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
@@ -89,6 +91,9 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	private static final int BATCH_SIZE = 8192;
 	private static final PartitionSpec SPEC = PartitionSpec.unpartitioned();
 	private static final Schema ID_SCHEMA = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()), Types.NestedField.required(2, "value", Types.StringType.get()));
+	// the field ID of the id column
+	private static final int ID_FIELD = 1;
+	private static final long NO_SNAPSHOT = -1L;
 	private static final SortOrder ID_SORT_ORDER = SortOrder.builderFor(ID_SCHEMA).asc("id").build();
 	static final String COMPACTION_MIN_FILES = "kvin.compaction.min-files";
 	static final int DEFAULT_COMPACTION_MIN_FILES = 8;
@@ -487,6 +492,11 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		return new DataWriter<>(appender, FileFormat.PARQUET, path, SPEC, null, null, table.sortOrder());
 	}
 
+	private static long snapshotId(Table table) {
+		Snapshot snapshot = table.currentSnapshot();
+		return snapshot == null ? NO_SNAPSHOT : snapshot.snapshotId();
+	}
+
 	private static Map<String, String> tableProperties() {
 		return Map.of(TableProperties.DEFAULT_FILE_FORMAT, FileFormat.PARQUET.name(), TableProperties.FORMAT_VERSION, "2", TableProperties.PARQUET_COMPRESSION, "zstd");
 	}
@@ -508,6 +518,8 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 
 		long nextId;
 		boolean nextIdInitialized;
+		// the snapshot that nextId was calculated for
+		long nextIdSnapshot = NO_SNAPSHOT;
 
 		IdTable(String name, Table table, Table compactionTable) {
 			this.name = name;
@@ -520,10 +532,12 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 
 			/*
 			 * A different process may have appended ID mappings. We retain cached
-			 * mappings but calculate the high-water mark again only if new IDs must
-			 * be assigned during the current put operation.
+			 * mappings but calculate the high-water mark again only if the table
+			 * changed and new IDs must be assigned during the current put operation.
 			 */
-			nextIdInitialized = false;
+			if (snapshotId(table) != nextIdSnapshot) {
+				nextIdInitialized = false;
+			}
 		}
 
 		synchronized void ensureNextId() {
@@ -531,12 +545,34 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 				return;
 			}
 
-			final long[] max = {0};
-
-			scan(Expressions.alwaysTrue(), row -> max[0] = Math.max(max[0], (Long) row.get(0)));
-
-			nextId = max[0];
+			nextId = Math.max(nextId, maxId());
+			nextIdSnapshot = snapshotId(table);
 			nextIdInitialized = true;
+		}
+
+		/**
+		 * Returns the largest ID of the table. It is the largest upper bound of the
+		 * {@code id} column in the manifests, so that only the files without column
+		 * metrics are read.
+		 */
+		long maxId() {
+			long max = 0;
+			try (CloseableIterable<FileScanTask> tasks = table.newScan().includeColumnStats().planFiles()) {
+				for (FileScanTask task : tasks) {
+					Map<Integer, ByteBuffer> upperBounds = task.file().upperBounds();
+					ByteBuffer upper = upperBounds == null ? null : upperBounds.get(ID_FIELD);
+					if (upper != null) {
+						max = Math.max(max, Conversions.<Long>fromByteBuffer(Types.LongType.get(), upper));
+					} else {
+						final long[] fileMax = {max};
+						scan(task, Expressions.alwaysTrue(), row -> fileMax[0] = Math.max(fileMax[0], (Long) row.get(0)));
+						max = fileMax[0];
+					}
+				}
+			} catch (IOException e) {
+				throw new UncheckedIOException("Unable to read Iceberg ID table", e);
+			}
+			return max;
 		}
 
 		long id(URI uri) {
@@ -630,18 +666,22 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		void scan(Expression filter, java.util.function.Consumer<org.apache.iceberg.data.Record> consumer) {
 			try (CloseableIterable<FileScanTask> tasks = table.newScan().filter(filter).planFiles()) {
 				for (FileScanTask task : tasks) {
-					if (!task.deletes().isEmpty()) {
-						throw new IllegalStateException("Iceberg delete files are not supported by KvinIceberg ID reads");
-					}
-
-					try (CloseableIterable<org.apache.iceberg.data.Record> rows = Parquet.read(table.io().newInputFile(task.file().location())).split(task.start(), task.length()).project(ID_SCHEMA).filter(filter).createReaderFunc(schema -> GenericParquetReaders.buildReader(ID_SCHEMA, schema)).build()) {
-						for (org.apache.iceberg.data.Record row : rows) {
-							consumer.accept(row);
-						}
-					}
+					scan(task, filter, consumer);
 				}
 			} catch (IOException e) {
 				throw new UncheckedIOException("Unable to read Iceberg ID table", e);
+			}
+		}
+
+		private void scan(FileScanTask task, Expression filter, java.util.function.Consumer<org.apache.iceberg.data.Record> consumer) throws IOException {
+			if (!task.deletes().isEmpty()) {
+				throw new IllegalStateException("Iceberg delete files are not supported by KvinIceberg ID reads");
+			}
+
+			try (CloseableIterable<org.apache.iceberg.data.Record> rows = Parquet.read(table.io().newInputFile(task.file().location())).split(task.start(), task.length()).project(ID_SCHEMA).filter(filter).createReaderFunc(schema -> GenericParquetReaders.buildReader(ID_SCHEMA, schema)).build()) {
+				for (org.apache.iceberg.data.Record row : rows) {
+					consumer.accept(row);
+				}
 			}
 		}
 
@@ -673,7 +713,11 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 				nextId = Math.max(nextId, entry.getValue());
 			}
 
-			nextIdInitialized = true;
+			// other processes append only under the allocation lock, and a concurrent
+			// compaction does not change the largest ID
+			if (nextIdInitialized) {
+				nextIdSnapshot = snapshotId(table);
+			}
 		}
 
 		/**
