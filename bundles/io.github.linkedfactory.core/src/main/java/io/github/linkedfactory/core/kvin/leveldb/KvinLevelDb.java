@@ -31,7 +31,6 @@ import io.github.linkedfactory.core.kvin.util.Values;
 import io.github.linkedfactory.core.kvin.util.Varint;
 import net.enilink.commons.iterator.IExtendedIterator;
 import net.enilink.commons.iterator.NiceIterator;
-import net.enilink.commons.iterator.UniqueExtendedIterator;
 import net.enilink.commons.iterator.WrappedIterator;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
@@ -54,6 +53,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -534,6 +534,37 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 	}
 
 	/**
+	 * Returns the URIs of the IDs, without the IDs that are unknown. An external ID store
+	 * resolves them with one lookup.
+	 */
+	Map<Long, URI> toUris(Collection<Long> ids, EntryType entryType) {
+		Map<Long, URI> uris = new HashMap<>();
+		if (ownIds != null) {
+			for (long id : ids) {
+				URI uri = ownIds.getUri(id, entryType);
+				if (uri != null) {
+					uris.put(id, uri);
+				}
+			}
+			return uris;
+		}
+		try {
+			uris.putAll(idStore.getUris(ids, kind(entryType)));
+		} catch (IllegalStateException e) {
+			// an unknown ID; the others are looked up one by one
+			for (long id : ids) {
+				try {
+					uris.put(id, idStore.getUri(id, kind(entryType)));
+				} catch (IllegalStateException unknown) {
+					// the ID is unknown
+				}
+			}
+		}
+		uris.values().removeIf(Objects::isNull);
+		return uris;
+	}
+
+	/**
 	 * Returns the URI for the given ID.
 	 *
 	 * @return the URI or <code>null</code> if the ID is unknown
@@ -803,27 +834,25 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 		byte[] prefix = new byte[contextId.length + itemId.length + Long.BYTES + 1];
 		System.arraycopy(contextAndItemId, 0, prefix, 0, contextAndItemId.length);
 
-		DBIterator it = values.iterator();
-		it.seek(prefix);
-
-		return UniqueExtendedIterator.create(new StoreIterator<URI>(it) {
-			@Override
-			protected URI computeNext() {
-				Map.Entry<byte[], byte[]> entry = it.next();
-				byte[] key = entry.getKey();
+		List<Long> propertyIds = new ArrayList<>();
+		try (DBIterator it = values.iterator()) {
+			it.seek(prefix);
+			while (it.hasNext()) {
+				byte[] key = it.next().getKey();
 				if (!startsWith(key, contextAndItemId)) {
-					return null;
+					break;
 				}
-				int propertyIdLength = varIntLength(key, contextAndItemId.length);
-				byte[] propertyIdBytes = new byte[propertyIdLength];
-				System.arraycopy(key, contextAndItemId.length, propertyIdBytes, 0, propertyIdBytes.length);
-				long propertyId = Varint.readUnsigned(ByteBuffer.wrap(propertyIdBytes));
+				long propertyId = Varint.readUnsigned(ByteBuffer.wrap(key, contextAndItemId.length,
+						key.length - contextAndItemId.length));
+				propertyIds.add(propertyId);
 				Varint.writeUnsigned(prefix, contextId.length + itemId.length, propertyId + 1);
 				// go to next property
 				it.seek(prefix);
-				return toUri(propertyIdBytes, EntryType.PropertyToId);
 			}
-		});
+		}
+		// the URIs of all properties with one lookup
+		Map<Long, URI> uris = toUris(propertyIds, EntryType.PropertyToId);
+		return WrappedIterator.create(propertyIds.stream().map(uris::get).filter(Objects::nonNull).iterator());
 	}
 
 	/**

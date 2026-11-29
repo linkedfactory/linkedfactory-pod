@@ -642,6 +642,46 @@ public class KvinMemTable implements Kvin {
 		return uri;
 	}
 
+	/**
+	 * Returns the URIs of the IDs, without the IDs that are unknown. The IDs that are not
+	 * cached are resolved with one lookup.
+	 */
+	Map<Long, URI> toUris(Collection<Long> ids, IdKind kind) {
+		Map<Long, URI> uris = new HashMap<>();
+		List<Long> missing = new ArrayList<>();
+		for (long id : ids) {
+			URI uri = idToUriCache.getIfPresent(new IdCacheKey(id, kind));
+			if (uri != null) {
+				uris.put(id, uri);
+			} else {
+				missing.add(id);
+			}
+		}
+		if (missing.isEmpty()) {
+			return uris;
+		}
+		Map<Long, URI> found;
+		try {
+			found = idStore.getUris(missing, kind);
+		} catch (IllegalStateException e) {
+			// an unknown ID; the others are looked up one by one
+			found = new HashMap<>();
+			for (long id : missing) {
+				URI uri = toUriOrNull(id, kind);
+				if (uri != null) {
+					found.put(id, uri);
+				}
+			}
+		}
+		found.forEach((id, uri) -> {
+			if (uri != null) {
+				cache(uri, kind, id);
+				uris.put(id, uri);
+			}
+		});
+		return uris;
+	}
+
 	@Override
 	public IExtendedIterator<KvinTuple> fetch(URI item, URI property, URI context, long limit) {
 		return fetch(item, property, context, KvinTuple.TIME_MAX_VALUE, 0L, limit, 0L, null);
@@ -746,6 +786,8 @@ public class KvinMemTable implements Kvin {
 			}
 			propertyIds = List.of(propertyId);
 		}
+		// the URIs of all properties with one lookup
+		Map<Long, URI> propertyUris = property != null ? Map.of() : toUris(propertyIds, IdKind.PROPERTY);
 		Iterator<Long> properties = propertyIds.iterator();
 		long recordLimit = limit == 0 ? Long.MAX_VALUE : limit;
 		return new NiceIterator<>() {
@@ -756,7 +798,7 @@ public class KvinMemTable implements Kvin {
 			public boolean hasNext() {
 				while (!records.hasNext() && properties.hasNext()) {
 					long propertyId = properties.next();
-					currentProperty = property != null ? property : toUri(propertyId, IdKind.PROPERTY);
+					currentProperty = property != null ? property : propertyUris.get(propertyId);
 					if (currentProperty != null) {
 						try (var it = tableFiles.fetch(itemId, propertyId, contextId, end, begin, recordLimit,
 								interval, null)) {
@@ -889,13 +931,7 @@ public class KvinMemTable implements Kvin {
 	}
 
 	private List<URI> properties(long itemId, long contextId) {
-		List<URI> properties = new ArrayList<>();
-		for (long propertyId : propertyIds(itemId, contextId)) {
-			URI property = toUri(propertyId, IdKind.PROPERTY);
-			if (property != null) {
-				properties.add(property);
-			}
-		}
+		List<URI> properties = new ArrayList<>(toUris(propertyIds(itemId, contextId), IdKind.PROPERTY).values());
 		properties.sort(Comparator.comparing(URI::toString));
 		return properties;
 	}

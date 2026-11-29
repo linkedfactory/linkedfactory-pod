@@ -202,6 +202,163 @@ public class IcebergIdStoreTest {
 	}
 
 	@Test
+	public void sizesTheBloomFilterForTheRowsOfARowGroup() {
+		// 1000 values need about 2600 bytes for a false positive rate of 0.01%
+		assertEquals(4096, IcebergIdStore.bloomFilterBytes(1000, 45));
+		// a row group has about 19000 rows of 55 bytes
+		assertEquals(65536, IcebergIdStore.bloomFilterBytes(100_000, 45));
+		assertEquals(65536, IcebergIdStore.bloomFilterBytes(1_000_000, 45));
+		// shorter URIs give more rows per row group
+		assertEquals(262144, IcebergIdStore.bloomFilterBytes(1_000_000, 10));
+		assertEquals(32, IcebergIdStore.bloomFilterBytes(1, 45));
+		// at most about 95000 rows of the shortest URIs fit into a row group
+		assertEquals(262144, IcebergIdStore.bloomFilterBytes(Long.MAX_VALUE, 0));
+	}
+
+	@Test
+	public void writesSmallFilesWithBloomFiltersForTheUris() throws Exception {
+		List<URI> uris = new ArrayList<>();
+		for (int i = 0; i < 1000; i++) {
+			uris.add(URIs.createURI("http://example.org/plant/line" + (i % 50) + "/machine" + i));
+		}
+		store.getIds(uris, IdKind.ITEM, true);
+		store.flush();
+
+		List<org.apache.iceberg.DataFile> files = dataFiles(table("items"));
+		assertEquals(1, files.size());
+		// a Bloom filter of the default size alone has 1 MB
+		assertTrue("File size: " + files.get(0).fileSizeInBytes(), files.get(0).fileSizeInBytes() < 32 * 1024);
+		try (var reader = org.apache.parquet.hadoop.ParquetFileReader.open(org.apache.parquet.hadoop.util.HadoopInputFile.fromPath(
+				new org.apache.hadoop.fs.Path(files.get(0).location()), new Configuration()))) {
+			var block = reader.getFooter().getBlocks().get(0);
+			var filter = reader.readBloomFilter(block.getColumns().get(1));
+			assertNotNull(filter);
+			for (URI uri : uris) {
+				assertTrue(filter.findHash(filter.hash(org.apache.parquet.io.api.Binary.fromString(uri.toString()))));
+			}
+		}
+		assertResolves(uris);
+	}
+
+	@Test
+	public void keepsOnlyTheLatestMetadataFiles() throws Exception {
+		flushOneItemEach("metadata", 30);
+		store.awaitCompaction();
+
+		var table = table("items");
+		assertEquals("true", table.properties().get(org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED));
+		long metadataFiles;
+		try (var paths = Files.list(directory.resolve("iceberg-ids/items/metadata"))) {
+			metadataFiles = paths.filter(path -> path.toString().endsWith(".metadata.json")).count();
+		}
+		// the current version and at most write.metadata.previous-versions-max earlier versions
+		assertTrue("Metadata files: " + metadataFiles, metadataFiles <= 11);
+	}
+
+	@Test
+	public void setsTheMetadataPropertiesOfTablesOfEarlierVersions() throws Exception {
+		store.close();
+		var table = table("items");
+		table.updateProperties().remove(org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED)
+				.set(org.apache.iceberg.TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "3").commit();
+
+		store = new IcebergIdStore(directory.toString());
+		table.refresh();
+		assertEquals("true", table.properties().get(org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED));
+		// a property that is set keeps its value
+		assertEquals("3", table.properties().get(org.apache.iceberg.TableProperties.METADATA_PREVIOUS_VERSIONS_MAX));
+	}
+
+	private IcebergIdStore openWithMirror() {
+		return new IcebergIdStore(KvinIcebergOptions.builder(directory.toString())
+				.idCacheDirectory(directory.resolve("id-cache")).build());
+	}
+
+	private void deleteDataFiles() throws Exception {
+		try (var paths = Files.list(directory.resolve("iceberg-ids/data"))) {
+			for (Path path : paths.toList()) {
+				Files.delete(path);
+			}
+		}
+	}
+
+	@Test
+	public void answersLookupsFromTheLocalCopy() throws Exception {
+		store.close();
+		store = openWithMirror();
+		List<URI> uris = new ArrayList<>();
+		for (int i = 0; i < 100; i++) {
+			uris.add(URIs.createURI("urn:ids:mirror:" + i));
+		}
+		Map<URI, Long> created = store.getIds(uris, IdKind.ITEM, true);
+		store.flush();
+		store.close();
+
+		// without the data files of the tables, only the local copy has the mappings
+		deleteDataFiles();
+		store = openWithMirror();
+		assertEquals(created, store.getIds(uris, IdKind.ITEM, false));
+		Map<Long, URI> reverse = new java.util.HashMap<>();
+		created.forEach((uri, id) -> reverse.put(id, uri));
+		assertEquals(reverse, store.getUris(reverse.keySet(), IdKind.ITEM));
+	}
+
+	@Test
+	public void copiesTheMappingsThatLookupsRead() throws Exception {
+		URI item = URIs.createURI("urn:ids:mirror:read");
+		URI property = URIs.createURI("urn:ids:mirror:property");
+		long itemId = store.getId(item, IdKind.ITEM, true);
+		long propertyId = store.getId(property, IdKind.PROPERTY, true);
+		store.flush();
+		store.close();
+
+		store = openWithMirror();
+		assertEquals(itemId, store.getId(item, IdKind.ITEM, false));
+		assertEquals(property, store.getUri(propertyId, IdKind.PROPERTY));
+		store.close();
+
+		deleteDataFiles();
+		store = openWithMirror();
+		assertEquals(itemId, store.getId(item, IdKind.ITEM, false));
+		assertEquals(property, store.getUri(propertyId, IdKind.PROPERTY));
+		// unknown URIs are not copied
+		assertEquals(0, store.getId(URIs.createURI("urn:ids:mirror:unknown"), IdKind.ITEM, false));
+	}
+
+	@Test
+	public void clearsTheLocalCopyOfReplacedTables() throws Exception {
+		store.close();
+		store = openWithMirror();
+		URI first = URIs.createURI("urn:ids:mirror:first");
+		assertEquals(1, store.getId(first, IdKind.ITEM, true));
+		store.flush();
+		store.close();
+
+		// a new archive at the same location assigns the ID to another URI
+		FileUtils.deleteDirectory(directory.resolve("iceberg-ids").toFile());
+		store = openWithMirror();
+		URI second = URIs.createURI("urn:ids:mirror:second");
+		assertEquals(1, store.getId(second, IdKind.ITEM, true));
+		store.flush();
+		assertEquals(second, store.getUri(1, IdKind.ITEM));
+		assertEquals(2, store.getId(first, IdKind.ITEM, true));
+	}
+
+	@Test
+	public void readsTheTablesIfTheLocalCopyIsInUse() throws Exception {
+		store.close();
+		store = openWithMirror();
+		URI uri = URIs.createURI("urn:ids:mirror:shared");
+		long id = store.getId(uri, IdKind.ITEM, true);
+		store.flush();
+		// the copy is open in the first store
+		try (var other = openWithMirror()) {
+			assertEquals(id, other.getId(uri, IdKind.ITEM, false));
+			assertEquals(uri, other.getUri(id, IdKind.ITEM));
+		}
+	}
+
+	@Test
 	public void compactsTheFilesOfManyFlushesInTheBackground() throws Exception {
 		List<URI> uris = flushOneItemEach("many", 40);
 		store.awaitCompaction();

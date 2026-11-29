@@ -64,7 +64,8 @@ public class KvinPartitionedHotStoreSwapTest {
 	}
 
 	List<String> hotStoreDirectories() {
-		File[] files = tempDir.listFiles(file -> file.isDirectory() && !file.getName().equals("archive"));
+		File[] files = tempDir.listFiles(file -> file.isDirectory() && !file.getName().equals("archive")
+				&& !file.getName().equals(KvinPartitioned.ID_CACHE_DIRECTORY));
 		return java.util.Arrays.stream(files).map(File::getName).sorted().toList();
 	}
 

@@ -34,6 +34,7 @@ import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.PropertyUtil;
 import org.apache.parquet.column.ParquetProperties;
+import org.apache.parquet.column.values.bloomfilter.BlockSplitBloomFilter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -41,7 +42,9 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -89,6 +92,8 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	private static final int MAX_COMMIT_RETRIES = 5;
 	private static final int ID_CACHE_SIZE = 250_000;
 	private static final int BATCH_SIZE = 8192;
+	// the most URIs that are remembered as not found by the last scan
+	private static final int MAX_ABSENT_URIS = 4 * BATCH_SIZE;
 	private static final PartitionSpec SPEC = PartitionSpec.unpartitioned();
 	private static final Schema ID_SCHEMA = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()), Types.NestedField.required(2, "value", Types.StringType.get()));
 	// the field ID of the id column
@@ -101,6 +106,28 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	private static final int COMPACTION_MAX_INPUT_FILES = 128;
 	// small row groups, so that the ID statistics and the Bloom filters of the URIs skip most of a file
 	static final long ID_ROW_GROUP_SIZE = 1024 * 1024;
+	/*
+	 * Each commit writes a new metadata file with all snapshots, so that the metadata files
+	 * would grow quadratically with the number of flushes. A table property that is set
+	 * keeps its value.
+	 */
+	static final Map<String, String> METADATA_PROPERTIES = Map.of(
+			TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true",
+			TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "10");
+	/*
+	 * The false positive rate of the Bloom filters for one URI. A lookup checks the URIs of a
+	 * batch at once and reads a row group if one of them passes the filter, so that a rate of
+	 * 1% would read nearly every row group for a batch of 1000 URIs.
+	 */
+	static final double BLOOM_FILTER_FPP = 1e-4;
+	// the bytes of a row in a row group besides the ID and the URI, as measured for Parquet 1.18
+	private static final int ROW_OVERHEAD_BYTES = 2;
+	/*
+	 * Runs the tasks of scans and commits in the calling thread. Iceberg polls for tasks of
+	 * other threads in steps of up to 10 ms, which takes longer than the tasks of the small
+	 * ID tables.
+	 */
+	private static final ExecutorService IN_CALLER = com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService();
 	private static final Cache<String, Coordinator> COORDINATORS = CacheBuilder.newBuilder().weakValues().build();
 
 	private final ArchiveLocation root;
@@ -119,9 +146,13 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		return thread;
 	});
 	private final AtomicBoolean compactionScheduled = new AtomicBoolean();
+	// the local copy of the committed mappings, or null
+	private final LocalIdMirror mirror;
 
 	private static final class Coordinator {
 		IcebergIdStore writer;
+		// serializes the commits of appends and compactions, without blocking lookups
+		final Object commits = new Object();
 	}
 
 	public IcebergIdStore(String archiveLocation) {
@@ -170,6 +201,14 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 						if (!table.schema().sameSchema(ID_SCHEMA) || !table.spec().isUnpartitioned()) {
 							throw new IllegalStateException("Incompatible Iceberg ID table at " + location);
 						}
+						Map<String, String> missing = new HashMap<>(METADATA_PROPERTIES);
+						missing.keySet().removeAll(table.properties().keySet());
+						if (!missing.isEmpty()) {
+							// tables of earlier versions kept every metadata file
+							var update = table.updateProperties();
+							missing.forEach(update::set);
+							update.commit();
+						}
 						if (!table.sortOrder().sameOrder(ID_SORT_ORDER)) {
 							// new appends and merges are sorted by ID; earlier files are sorted when merged
 							table.replaceSortOrder().asc("id").commit();
@@ -178,7 +217,7 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 						// a separate instance, so that compaction neither shares state with nor blocks lookups
 						Table compactionTable = tables.load(location);
 						enableManifestCaching(compactionTable);
-						ids[kind] = new IdTable(names[kind], table, compactionTable);
+						ids[kind] = new IdTable(kind, names[kind], table, compactionTable);
 					}
 				}
 			}
@@ -186,6 +225,20 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			throw new UncheckedIOException("Unable to initialize Iceberg IDs at " + root, e);
 		} catch (java.util.concurrent.ExecutionException e) {
 			throw new IllegalStateException(e);
+		}
+		mirror = openMirror(options.idCacheDirectory());
+	}
+
+	private LocalIdMirror openMirror(Path directory) {
+		if (directory == null) {
+			return null;
+		}
+		try {
+			return LocalIdMirror.open(directory, java.util.Arrays.stream(ids).map(idTable -> idTable.table.uuid().toString()).toList());
+		} catch (IOException | RuntimeException e) {
+			// for example, if another process uses the directory
+			log.warn("Unable to open the local copy of the Iceberg IDs at {}; IDs are read from {}", directory, root, e);
+			return null;
 		}
 	}
 
@@ -383,6 +436,13 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			ManifestFiles.dropCache(idTable.table.io());
 			ManifestFiles.dropCache(idTable.compactionTable.io());
 		}
+		if (mirror != null) {
+			try {
+				mirror.close();
+			} catch (IOException e) {
+				log.warn("Unable to close the local copy of the Iceberg IDs of {}", root, e);
+			}
+		}
 	}
 
 	/**
@@ -482,14 +542,39 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	 * Returns a writer of a data file sorted by ID, with small row groups and a Bloom filter for
 	 * the URIs. Creates missing parent directories of local files.
 	 */
-	private static DataWriter<org.apache.iceberg.data.Record> newWriter(Table table, String path) throws IOException {
+	private static DataWriter<org.apache.iceberg.data.Record> newWriter(Table table, String path, long rows,
+			double uriBytes) throws IOException {
 		var appender = Parquet.write(table.io().newOutputFile(path)).forTable(table)
 				.set(TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES, Long.toString(ID_ROW_GROUP_SIZE))
 				.set(TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX + "value", "true")
+				.set(TableProperties.PARQUET_BLOOM_FILTER_MAX_BYTES, Integer.toString(bloomFilterBytes(rows, uriBytes)))
 				.writerVersion(ParquetProperties.WriterVersion.PARQUET_2_0)
 				.createWriterFunc(message -> GenericParquetWriter.create(ID_SCHEMA, message))
 				.<org.apache.iceberg.data.Record>build();
 		return new DataWriter<>(appender, FileFormat.PARQUET, path, SPEC, null, null, table.sortOrder());
+	}
+
+	/**
+	 * Returns the size of the Bloom filter of a row group for a false positive rate of
+	 * {@link #BLOOM_FILTER_FPP}. Without an expected number of
+	 * values, Parquet gives each row group a filter of the maximum size, which is many times
+	 * larger than the row group of an ID table. Row groups are cut at about
+	 * {@link #ID_ROW_GROUP_SIZE} bytes of uncompressed rows, so the number of rows of a row
+	 * group follows from the average length of the URIs.
+	 *
+	 * @param rows     the number of rows of the file
+	 * @param uriBytes the average length of the URIs in UTF-8
+	 */
+	static int bloomFilterBytes(long rows, double uriBytes) {
+		long rowsPerRowGroup = (long) Math.ceil(ID_ROW_GROUP_SIZE / (Long.BYTES + ROW_OVERHEAD_BYTES + Math.max(1, uriBytes)));
+		long values = Math.max(1, Math.min(rows, rowsPerRowGroup));
+		long bytes = BlockSplitBloomFilter.optimalNumOfBits(values, BLOOM_FILTER_FPP) / 8;
+		// Parquet uses filters with a size that is a power of two
+		long size = Long.highestOneBit(Math.max(BlockSplitBloomFilter.LOWER_BOUND_BYTES, bytes));
+		if (size < bytes) {
+			size <<= 1;
+		}
+		return (int) Math.min(size, TableProperties.PARQUET_BLOOM_FILTER_MAX_BYTES_DEFAULT);
 	}
 
 	private static long snapshotId(Table table) {
@@ -498,7 +583,9 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	}
 
 	private static Map<String, String> tableProperties() {
-		return Map.of(TableProperties.DEFAULT_FILE_FORMAT, FileFormat.PARQUET.name(), TableProperties.FORMAT_VERSION, "2", TableProperties.PARQUET_COMPRESSION, "zstd");
+		Map<String, String> properties = new HashMap<>(METADATA_PROPERTIES);
+		properties.putAll(Map.of(TableProperties.DEFAULT_FILE_FORMAT, FileFormat.PARQUET.name(), TableProperties.FORMAT_VERSION, "2", TableProperties.PARQUET_COMPRESSION, "zstd"));
+		return properties;
 	}
 
 	private static void enableManifestCaching(Table table) {
@@ -508,6 +595,7 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	}
 
 	private final class IdTable {
+		final int index;
 		final String name;
 		final Table table;
 		final Table compactionTable;
@@ -520,8 +608,13 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		boolean nextIdInitialized;
 		// the snapshot that nextId was calculated for
 		long nextIdSnapshot = NO_SNAPSHOT;
+		// URIs that the last scan did not find, and the snapshot of that scan; the mappings of
+		// a snapshot never change, so another scan of the same snapshot would not find them
+		final Set<String> absent = new HashSet<>();
+		long absentSnapshot = NO_SNAPSHOT;
 
-		IdTable(String name, Table table, Table compactionTable) {
+		IdTable(int index, String name, Table table, Table compactionTable) {
+			this.index = index;
 			this.name = name;
 			this.table = table;
 			this.compactionTable = compactionTable;
@@ -557,7 +650,7 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		 */
 		long maxId() {
 			long max = 0;
-			try (CloseableIterable<FileScanTask> tasks = table.newScan().includeColumnStats().planFiles()) {
+			try (CloseableIterable<FileScanTask> tasks = table.newScan().planWith(IN_CALLER).includeColumnStats().planFiles()) {
 				for (FileScanTask task : tasks) {
 					Map<Integer, ByteBuffer> upperBounds = task.file().upperBounds();
 					ByteBuffer upper = upperBounds == null ? null : upperBounds.get(ID_FIELD);
@@ -600,25 +693,52 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 				}
 			}
 
+			if (!missing.isEmpty() && mirror != null) {
+				fromMirror(() -> mirror.ids(index, missing.values())).forEach((uri, id) -> {
+					missing.remove(uri.toString());
+					result.put(uri, id);
+					forward.put(uri, id);
+					reverse.put(id, uri);
+				});
+			}
+
 			if (!missing.isEmpty()) {
 				if (refresh) {
 					table.refresh();
 				}
+				long snapshot = snapshotId(table);
+				if (snapshot != absentSnapshot) {
+					absent.clear();
+					absentSnapshot = snapshot;
+				} else if (absent.containsAll(missing.keySet())) {
+					return result;
+				}
+				Map<URI, Long> scanned = new HashMap<>();
 				scan(Expressions.in("value", missing.keySet()), row -> {
 					URI uri = missing.get(row.get(1).toString());
 					if (uri == null) {
 						return;
 					}
 					long found = (Long) row.get(0);
-					Long previous = result.put(uri, found);
+					Long previous = scanned.put(uri, found);
 					if (previous != null && previous != found) {
 						throw new IllegalStateException("Duplicate Iceberg URI mapping for " + uri);
 					}
 				});
-				result.forEach((uri, found) -> {
+				scanned.forEach((uri, found) -> {
+					result.put(uri, found);
 					forward.put(uri, found);
 					reverse.put(found, uri);
 				});
+				toMirror(scanned);
+				if (absent.size() + missing.size() > MAX_ABSENT_URIS) {
+					absent.clear();
+				}
+				for (Map.Entry<String, URI> entry : missing.entrySet()) {
+					if (!scanned.containsKey(entry.getValue())) {
+						absent.add(entry.getKey());
+					}
+				}
 			}
 
 			return result;
@@ -636,8 +756,18 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 				}
 			}
 
+			if (!missing.isEmpty() && mirror != null) {
+				fromMirror(() -> mirror.uris(index, missing)).forEach((id, uri) -> {
+					missing.remove(id);
+					result.put(id, uri);
+					reverse.put(id, uri);
+					forward.put(uri, id);
+				});
+			}
+
 			if (!missing.isEmpty()) {
 				table.refresh();
+				Map<URI, Long> scanned = new HashMap<>();
 				scan(Expressions.in("id", missing), row -> {
 					long id = (Long) row.get(0);
 					if (!missing.contains(id)) {
@@ -654,17 +784,43 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 						throw new IllegalStateException("Unknown Iceberg URI ID: " + id);
 					}
 				}
-				result.forEach((id, uri) -> {
+				for (long id : missing) {
+					URI uri = result.get(id);
 					reverse.put(id, uri);
 					forward.put(uri, id);
-				});
+					scanned.put(uri, id);
+				}
+				toMirror(scanned);
 			}
 
 			return result;
 		}
 
+		/**
+		 * Reads from the local copy; a failure is logged, and the tables are read instead.
+		 */
+		private <K, V> Map<K, V> fromMirror(java.util.function.Supplier<Map<K, V>> read) {
+			try {
+				return read.get();
+			} catch (RuntimeException e) {
+				log.warn("Reading the local copy of the Iceberg ID table {} failed", name, e);
+				return Map.of();
+			}
+		}
+
+		private void toMirror(Map<URI, Long> mappings) {
+			if (mirror == null) {
+				return;
+			}
+			try {
+				mirror.put(index, mappings);
+			} catch (RuntimeException e) {
+				log.warn("Writing the local copy of the Iceberg ID table {} failed", name, e);
+			}
+		}
+
 		void scan(Expression filter, java.util.function.Consumer<org.apache.iceberg.data.Record> consumer) {
-			try (CloseableIterable<FileScanTask> tasks = table.newScan().filter(filter).planFiles()) {
+			try (CloseableIterable<FileScanTask> tasks = table.newScan().planWith(IN_CALLER).filter(filter).planFiles()) {
 				for (FileScanTask task : tasks) {
 					scan(task, filter, consumer);
 				}
@@ -691,7 +847,9 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			}
 
 			String path = root.resolve("iceberg-ids/data/" + UUID.randomUUID() + ".parquet");
-			DataWriter<org.apache.iceberg.data.Record> writer = newWriter(table, path);
+			double uriBytes = mappings.keySet().stream()
+					.mapToInt(uri -> uri.toString().getBytes(StandardCharsets.UTF_8).length).average().orElse(0);
+			DataWriter<org.apache.iceberg.data.Record> writer = newWriter(table, path, mappings.size(), uriBytes);
 			try (writer) {
 				// sorted by ID, so that compaction merges the file without sorting it
 				List<Map.Entry<URI, Long>> sorted = new ArrayList<>(mappings.entrySet());
@@ -707,6 +865,8 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			commitIdAppend(writer.toDataFile());
 			scheduleCompaction();
 
+			// only committed mappings are copied
+			toMirror(mappings);
 			for (Map.Entry<URI, Long> entry : mappings.entrySet()) {
 				forward.put(entry.getKey(), entry.getValue());
 				reverse.put(entry.getValue(), entry.getKey());
@@ -749,7 +909,7 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 					throw new IllegalArgumentException("Compacting Iceberg IDs requires kvin.compaction.min-files >= 2");
 				}
 				TreeMap<Integer, List<DataFile>> tiers = new TreeMap<>();
-				try (CloseableIterable<FileScanTask> tasks = table.newScan().useSnapshot(snapshot.snapshotId()).planFiles()) {
+				try (CloseableIterable<FileScanTask> tasks = table.newScan().planWith(IN_CALLER).useSnapshot(snapshot.snapshotId()).planFiles()) {
 					for (FileScanTask task : tasks) {
 						if (!task.deletes().isEmpty()) {
 							throw new IllegalStateException("Iceberg delete files are not supported by KvinIceberg ID tables");
@@ -767,9 +927,16 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 				}
 				path = root.resolve("iceberg-ids/data/" + UUID.randomUUID() + ".parquet");
 				DataFile merged = merge(table, inputs, path);
-				// concurrent appends are safe; a concurrent compaction of the same files conflicts
-				table.newRewrite().validateFromSnapshot(snapshot.snapshotId())
-						.rewriteFiles(new LinkedHashSet<>(inputs), Set.of(merged)).commit();
+				/*
+				 * Appends of this JVM commit under the same lock, so that neither has to retry a
+				 * commit after waiting. Appends of other processes are safe; a concurrent
+				 * compaction of the same files conflicts.
+				 */
+				synchronized (coordinator.commits) {
+					table.refresh();
+					table.newRewrite().scanManifestsWith(IN_CALLER).validateFromSnapshot(snapshot.snapshotId())
+							.rewriteFiles(new LinkedHashSet<>(inputs), Set.of(merged)).commit();
+				}
 				log.debug("Merged {} files of the Iceberg ID table {}", inputs.size(), name);
 				return true;
 			} catch (CommitStateUnknownException e) {
@@ -821,7 +988,12 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 						queue.add(new Cursor(iterator, iterator.next()));
 					}
 				}
-				DataWriter<org.apache.iceberg.data.Record> writer = newWriter(table, path);
+				long rows = files.stream().mapToLong(DataFile::recordCount).sum();
+				// the first URI of each file estimates the length of all
+				double uriBytes = queue.stream()
+						.mapToInt(cursor -> cursor.row().get(1).toString().getBytes(StandardCharsets.UTF_8).length)
+						.average().orElse(0);
+				DataWriter<org.apache.iceberg.data.Record> writer = newWriter(table, path, rows, uriBytes);
 				try (writer) {
 					org.apache.iceberg.data.Record last = null;
 					while (!queue.isEmpty()) {
@@ -852,8 +1024,10 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		private void commitIdAppend(DataFile file) {
 			for (int attempt = 1; attempt <= MAX_COMMIT_RETRIES; attempt++) {
 				try {
-					table.refresh();
-					table.newAppend().appendFile(file).commit();
+					synchronized (coordinator.commits) {
+						table.refresh();
+						table.newAppend().scanManifestsWith(IN_CALLER).appendFile(file).commit();
+					}
 					return;
 				} catch (CommitFailedException e) {
 					if (attempt == MAX_COMMIT_RETRIES) {

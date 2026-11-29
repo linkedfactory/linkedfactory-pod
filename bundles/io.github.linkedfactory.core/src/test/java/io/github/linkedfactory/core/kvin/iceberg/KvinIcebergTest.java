@@ -240,15 +240,22 @@ public class KvinIcebergTest {
 				assertEquals(List.of(1, 2), values.toList().stream().map(tuple -> tuple.value).toList());
 			}
 		}
-		// Missing URIs are not negatively cached and must be checked again.
-		verify(items, times(2)).newScan();
-		verify(properties, times(2)).newScan();
+		// missing URIs are only checked again after the table changed
+		verify(items, times(1)).newScan();
+		verify(properties, times(1)).newScan();
 		try (IExtendedIterator<KvinTuple> values = store.fetch(List.of(item, other),
 				List.of(property, secondProperty), null, 2, 1, 0, 0, null)) {
 			assertEquals(2, values.toList().size());
 		}
-		verify(items, times(2)).newScan();
-		verify(properties, times(2)).newScan();
+		verify(items, times(1)).newScan();
+		verify(properties, times(1)).newScan();
+
+		store.put(new KvinTuple(null, URIs.createURI("urn:test:new"), property, 3, 0, 3));
+		clearInvocations(items);
+		try (IExtendedIterator<KvinTuple> values = store.fetch(List.of(missing), List.of(property), null, 2, 1, 0, 0, null)) {
+			assertEquals(0, values.toList().size());
+		}
+		verify(items, times(1)).newScan();
 	}
 
 	@Test

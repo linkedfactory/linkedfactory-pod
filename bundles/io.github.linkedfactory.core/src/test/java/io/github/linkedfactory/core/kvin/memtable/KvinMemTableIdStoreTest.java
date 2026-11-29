@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -40,6 +41,8 @@ public class KvinMemTableIdStoreTest {
 	static class RecordingIdStore implements IdStore {
 		final IdStore delegate;
 		final List<Collection<URI>> creatingCalls = new ArrayList<>();
+		final List<Set<Long>> uriLookups = new ArrayList<>();
+		int singleUriLookups;
 		int flushes;
 
 		RecordingIdStore(IdStore delegate) {
@@ -61,7 +64,14 @@ public class KvinMemTableIdStoreTest {
 
 		@Override
 		public URI getUri(long id, IdKind kind) {
+			singleUriLookups++;
 			return delegate.getUri(id, kind);
+		}
+
+		@Override
+		public Map<Long, URI> getUris(Collection<Long> ids, IdKind kind) {
+			uriLookups.add(Set.copyOf(ids));
+			return delegate.getUris(ids, kind);
 		}
 
 		@Override
@@ -154,6 +164,27 @@ public class KvinMemTableIdStoreTest {
 			// the items of the table files are found by URI again
 			assertEquals(List.of(ITEM, CHILD), store.descendants(ITEM, Kvin.DEFAULT_CONTEXT).toList());
 			assertEquals(List.of(CHILD), store.descendants(CHILD, Kvin.DEFAULT_CONTEXT).toList());
+		}
+	}
+
+	@Test
+	public void resolvesThePropertiesOfAnItemWithOneLookup() throws IOException {
+		URI other = URIs.createURI("http://example.org/pressure");
+		URI third = URIs.createURI("http://example.org/speed");
+		try (KvinMemTableCloser closer = new KvinMemTableCloser(open("store"))) {
+			closer.store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 1, 0, 1.0),
+					new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, other, 1, 0, 2.0),
+					new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, third, 1, 0, 3.0));
+		}
+		try (KvinMemTableCloser closer = new KvinMemTableCloser(open("store"))) {
+			// opening the store resolves its items
+			ids.uriLookups.clear();
+			ids.singleUriLookups = 0;
+			assertEquals(List.of(other, third, PROPERTY), closer.store.properties(ITEM, Kvin.DEFAULT_CONTEXT).toList());
+			assertEquals(3, closer.store.fetch(ITEM, null, Kvin.DEFAULT_CONTEXT, 0).toList().size());
+			assertEquals(0, ids.singleUriLookups);
+			// the fetch finds the URIs in the cache of the store
+			assertEquals(List.of(Set.of(1L, 2L, 3L)), ids.uriLookups);
 		}
 	}
 

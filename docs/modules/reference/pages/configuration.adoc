@@ -283,8 +283,12 @@ Null contexts select ID `0`; null properties and the interface's `-1` property s
 Latest-value fetches include negative timestamps.
 `IcebergIdStore` implements `IdStore` for all `IdKind` values and can be used without a record store.
 Location-based constructors take the archive root and preserve the existing directory layout.
-`KvinIceberg`, `IcebergRecordStore`, and `IcebergIdStore` also take a `KvinIcebergOptions` object with all settings of the service configuration; the URI-ID store uses only its location and Hadoop properties.
+`KvinIceberg`, `IcebergRecordStore`, and `IcebergIdStore` also take a `KvinIcebergOptions` object with all settings of the service configuration; the URI-ID store uses only its location, its Hadoop properties, and its ID cache directory.
+`KvinIcebergOptions.Builder.idCacheDirectory(path)` names a local directory for a copy of the URI-ID mappings in LevelDB, which answers lookups without reading the URI-ID tables; by default, there is no copy.
+The copy is filled with the mappings that the store writes or reads, and is cleared if the URI-ID tables at the archive location were replaced.
+Only one process can use the directory; another process reads its IDs from the URI-ID tables.
 `KvinPartitioned` takes such an object for its archive; its location is the archive location, and its cleanup interval is ignored.
+If the object names no ID cache directory, `KvinPartitioned` keeps the copy in `id-cache/` of its directory.
 It also takes a `HotStore.Factory` for the stores of new values in the `hot-<n>/` directories: `HotStore.LEVELDB`, the default, or `HotStore.MEMTABLE`.
 Open a store always with the same factory; a store of the other type does not read the values in these directories.
 The factory receives the `IdStore` of the archive, or `null` if the archive is not a `KvinIceberg` store.
@@ -421,10 +425,14 @@ Instances within the same JVM coordinate automatically, flushing the previous wr
 The facade resolves IDs in batches and flushes mappings before passing records to the record store, keeping pending mappings and record buffers bounded.
 A flush failure retains the allocation lock and pending mappings for retry, preventing reassignment of IDs already handed to callers.
 Each flush adds one data file to each URI-ID table with new mappings.
+Stores in the same JVM commit these files and the compactions one at a time.
 After a flush, the URI-ID tables are compacted in a background thread, like the value table: when a table has as many files of one tier as its property `kvin.compaction.min-files` (default 8), they are merged into one file, so the number of files grows only logarithmically with the number of mappings.
 `compact()` of `IcebergIdStore` runs the compaction and throws its failures; failures of the background compaction are logged, and the mappings stay unchanged.
 The files of the URI-ID tables are sorted by ID and have row groups of 1 MB with a Bloom filter for the URIs.
+The Bloom filter of a row group is sized for its number of URIs with a false positive rate of 0.01%, so that a lookup of a batch of URIs reads few row groups; for URIs of 45 bytes, a filter has 64 KB.
 Files of earlier versions are sorted when they are merged.
+The URI-ID tables set `write.metadata.delete-after-commit.enabled` to `true` and `write.metadata.previous-versions-max` to `10`, so that each commit deletes the oldest metadata files.
+Tables of earlier versions get these properties when they are opened; a property that is already set keeps its value.
 
 `IdStore.getIds(uris, kind, createIfNotExists)` and `getUris(ids, kind)` return maps keyed by distinct inputs, without a result-order guarantee.
 Unknown URIs are omitted when creation is disabled; unknown reverse IDs raise an error.

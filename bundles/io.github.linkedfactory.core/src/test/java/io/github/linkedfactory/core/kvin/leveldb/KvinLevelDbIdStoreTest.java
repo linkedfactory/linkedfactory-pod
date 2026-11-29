@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.junit.Assert.assertArrayEquals;
@@ -48,6 +49,8 @@ public class KvinLevelDbIdStoreTest {
 	static class RecordingIdStore implements IdStore {
 		final IdStore delegate;
 		final List<Collection<URI>> creatingCalls = new ArrayList<>();
+		final List<Set<Long>> uriLookups = new ArrayList<>();
+		int singleUriLookups;
 
 		RecordingIdStore(IdStore delegate) {
 			this.delegate = delegate;
@@ -68,7 +71,14 @@ public class KvinLevelDbIdStoreTest {
 
 		@Override
 		public URI getUri(long id, IdKind kind) {
+			singleUriLookups++;
 			return delegate.getUri(id, kind);
+		}
+
+		@Override
+		public Map<Long, URI> getUris(Collection<Long> ids, IdKind kind) {
+			uriLookups.add(Set.copyOf(ids));
+			return delegate.getUris(ids, kind);
 		}
 
 		@Override
@@ -211,6 +221,27 @@ public class KvinLevelDbIdStoreTest {
 		// items without values in the context are not listed
 		assertTrue(store.delete(CHILD, Kvin.DEFAULT_CONTEXT));
 		assertEquals(List.of(ITEM), store.descendants(ITEM, Kvin.DEFAULT_CONTEXT).toList());
+	}
+
+	@Test
+	public void resolvesThePropertiesOfAnItemWithOneLookup() {
+		KvinLevelDb store = open("store");
+		URI third = URIs.createURI("http://example.org/speed");
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 1, 0, 1.0),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, OTHER_PROPERTY, 1, 0, 2.0),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, third, 1, 0, 3.0));
+		close(store);
+
+		ids = new RecordingIdStore(sharedIds);
+		store = open("store");
+		// opening the store resolves its items
+		ids.uriLookups.clear();
+		assertEquals(Set.of(PROPERTY, OTHER_PROPERTY, third), Set.copyOf(store.properties(ITEM, Kvin.DEFAULT_CONTEXT).toList()));
+		assertEquals(3, store.fetch(ITEM, null, Kvin.DEFAULT_CONTEXT, 0).toList().size());
+		assertEquals(0, ids.singleUriLookups);
+		// one lookup for the listing and one for the fetch of all properties
+		assertEquals(2, ids.uriLookups.size());
+		assertEquals(3, ids.uriLookups.get(0).size());
 	}
 
 	@Test

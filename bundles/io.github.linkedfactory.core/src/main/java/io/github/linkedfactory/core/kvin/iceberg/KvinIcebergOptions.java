@@ -5,6 +5,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.Schema;
 
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -31,6 +32,7 @@ public final class KvinIcebergOptions {
 	private final Map<String, String> tableProperties;
 	private final Map<String, String> hadoopProperties;
 	private final long pageCacheSize;
+	private final Path idCacheDirectory;
 
 	private KvinIcebergOptions(Builder builder) {
 		location = builder.location;
@@ -40,6 +42,7 @@ public final class KvinIcebergOptions {
 		tableProperties = Map.copyOf(builder.tableProperties);
 		hadoopProperties = Map.copyOf(builder.hadoopProperties);
 		pageCacheSize = builder.pageCacheSize;
+		idCacheDirectory = builder.idCacheDirectory;
 	}
 
 	/**
@@ -86,6 +89,13 @@ public final class KvinIcebergOptions {
 	}
 
 	/**
+	 * The local directory of the copy of the URI-ID mappings, or null if there is none.
+	 */
+	public Path idCacheDirectory() {
+		return idCacheDirectory;
+	}
+
+	/**
 	 * Creates a Hadoop configuration with the default resources and the Hadoop properties.
 	 * Creating one parses the default resources, so stores create it once.
 	 */
@@ -104,6 +114,7 @@ public final class KvinIcebergOptions {
 		builder.tableProperties.putAll(tableProperties);
 		builder.hadoopProperties.putAll(hadoopProperties);
 		builder.pageCacheSize = pageCacheSize;
+		builder.idCacheDirectory = idCacheDirectory;
 		return builder;
 	}
 
@@ -115,6 +126,7 @@ public final class KvinIcebergOptions {
 		private final Map<String, String> tableProperties = new LinkedHashMap<>();
 		private final Map<String, String> hadoopProperties = new LinkedHashMap<>();
 		private long pageCacheSize = DEFAULT_PAGE_CACHE_SIZE;
+		private Path idCacheDirectory;
 
 		private Builder() {
 		}
@@ -208,6 +220,16 @@ public final class KvinIcebergOptions {
 				throw new IllegalArgumentException("Page cache size must not be negative: " + bytes);
 			}
 			this.pageCacheSize = bytes;
+			return this;
+		}
+
+		/**
+		 * Local directory for a copy of the URI-ID mappings, which answers lookups without
+		 * reading the ID tables. Only one process can use the directory; if it is in use, IDs
+		 * are read from the ID tables. Null, the default, disables the copy.
+		 */
+		public Builder idCacheDirectory(Path directory) {
+			this.idCacheDirectory = directory;
 			return this;
 		}
 

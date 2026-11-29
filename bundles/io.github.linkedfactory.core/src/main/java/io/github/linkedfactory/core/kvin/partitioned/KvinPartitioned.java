@@ -48,6 +48,8 @@ public class KvinPartitioned implements Kvin {
 	protected File path;
 	protected Duration archiveInterval;
 	// hot store directories: hot-<n>, newer stores have larger numbers
+	// the local copy of the URI-IDs of the archive, if the archive options name no other directory
+	static final String ID_CACHE_DIRECTORY = "id-cache";
 	static final Pattern HOT_STORE_DIRECTORY = Pattern.compile("hot-(\\d+)");
 	// hot store directories of earlier versions, kept until they are archived
 	static final String LEGACY_HOT_STORE = "current", LEGACY_HOT_STORE_ARCHIVE = "current-archive";
@@ -134,7 +136,12 @@ public class KvinPartitioned implements Kvin {
 		this.archiveInterval = archiveInterval;
 		this.archiveLocation = archiveOptions.location();
 		try {
-			archiveStore = createArchiveStore(archiveOptions.toBuilder().cleanUpInterval(null).build());
+			KvinIcebergOptions.Builder options = archiveOptions.toBuilder().cleanUpInterval(null);
+			if (archiveOptions.idCacheDirectory() == null) {
+				// the hot stores create and read their URI-IDs in the archive
+				options.idCacheDirectory(new File(path, ID_CACHE_DIRECTORY).toPath());
+			}
+			archiveStore = createArchiveStore(options.build());
 		} catch (RuntimeException e) {
 			archiver.shutdown();
 			throw e;
