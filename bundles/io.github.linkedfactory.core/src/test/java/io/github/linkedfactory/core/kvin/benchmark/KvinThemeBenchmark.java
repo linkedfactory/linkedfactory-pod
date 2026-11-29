@@ -3,7 +3,10 @@ package io.github.linkedfactory.core.kvin.benchmark;
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIceberg;
+import io.github.linkedfactory.core.kvin.iceberg.KvinIcebergOptions;
 import io.github.linkedfactory.core.kvin.leveldb.KvinLevelDb;
+import io.github.linkedfactory.core.kvin.partitioned.HotStore;
+import io.github.linkedfactory.core.kvin.partitioned.KvinPartitioned;
 import io.github.linkedfactory.core.rdf4j.common.BaseFederatedServiceResolver;
 import io.github.linkedfactory.core.rdf4j.kvin.KvinFederatedService;
 import net.enilink.commons.iterator.IExtendedIterator;
@@ -27,12 +30,15 @@ import org.openjdk.jmh.runner.options.Options;
 import org.openjdk.jmh.runner.options.OptionsBuilder;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+import java.util.stream.Stream;
 
 /**
  * Compares Kvin stores on realistic use-case themes.
@@ -64,9 +70,99 @@ public class KvinThemeBenchmark {
 			Kvin open(Path dir) {
 				return new KvinIceberg(dir.toAbsolutePath().toString());
 			}
+		},
+		/**
+		 * A partitioned store with a memtable hot store and without cyclic archival, so all
+		 * values are read from the hot store.
+		 */
+		partitioned {
+			@Override
+			Kvin open(Path dir) throws IOException {
+				return openPartitioned(dir);
+			}
+		},
+		/**
+		 * A partitioned store with a memtable hot store whose values are all archived before
+		 * the measurement, so all values are read from the Iceberg archive.
+		 */
+		partitionedArchived {
+			@Override
+			Kvin open(Path dir) throws IOException {
+				return openPartitioned(dir);
+			}
+
+			@Override
+			void load(Path dir, Kvin kvin, List<List<KvinTuple>> batches) {
+				super.load(dir, kvin, batches);
+				archive(dir, (KvinPartitioned) kvin);
+			}
+		},
+		/**
+		 * A partitioned store with a memtable hot store whose older half of the values, by
+		 * time, is archived before the measurement, so reads merge the values of the hot store
+		 * and the archive.
+		 */
+		partitionedMixed {
+			@Override
+			Kvin open(Path dir) throws IOException {
+				return openPartitioned(dir);
+			}
+
+			@Override
+			void load(Path dir, Kvin kvin, List<List<KvinTuple>> batches) {
+				long min = Long.MAX_VALUE, max = Long.MIN_VALUE;
+				for (List<KvinTuple> batch : batches) {
+					for (KvinTuple tuple : batch) {
+						min = Math.min(min, tuple.time);
+						max = Math.max(max, tuple.time);
+					}
+				}
+				long middle = min + (max - min) / 2;
+				super.load(dir, kvin, filter(batches, t -> t.time < middle));
+				archive(dir, (KvinPartitioned) kvin);
+				super.load(dir, kvin, filter(batches, t -> t.time >= middle));
+			}
 		};
 
-		abstract Kvin open(Path dir);
+		abstract Kvin open(Path dir) throws IOException;
+
+		/**
+		 * Writes the theme's data into the opened store.
+		 */
+		void load(Path dir, Kvin kvin, List<List<KvinTuple>> batches) {
+			for (List<KvinTuple> batch : batches) {
+				kvin.put(batch);
+			}
+		}
+
+		static KvinPartitioned openPartitioned(Path dir) throws IOException {
+			return new KvinPartitioned(dir.toFile(), null,
+					KvinIcebergOptions.builder(dir.resolve("archive").toAbsolutePath().toString()).build(),
+					HotStore.MEMTABLE);
+		}
+
+		/**
+		 * Archives all values of the hot store and fails if they are not archived: a
+		 * successful archival removes the archived hot store, so one hot store remains.
+		 */
+		static void archive(Path dir, KvinPartitioned kvin) {
+			kvin.runArchival();
+			try (Stream<Path> files = Files.list(dir)) {
+				long hotStores = files.filter(f -> f.getFileName().toString().startsWith("hot-")).count();
+				if (hotStores != 1) {
+					throw new IllegalStateException("Archival failed, hot stores: " + hotStores);
+				}
+			} catch (IOException e) {
+				throw new UncheckedIOException(e);
+			}
+		}
+
+		static List<List<KvinTuple>> filter(List<List<KvinTuple>> batches, Predicate<KvinTuple> predicate) {
+			return batches.stream()
+					.map(batch -> batch.stream().filter(predicate).toList())
+					.filter(batch -> !batch.isEmpty())
+					.toList();
+		}
 	}
 
 	public enum Theme {
@@ -188,9 +284,7 @@ public class KvinThemeBenchmark {
 	public void setup() throws IOException {
 		storeDir = Files.createTempDirectory("kvin-" + store + "-" + theme);
 		kvin = store.open(storeDir);
-		for (List<KvinTuple> batch : theme.batches()) {
-			kvin.put(batch);
-		}
+		store.load(storeDir, kvin, theme.batches());
 
 		repository = new SailRepository(new MemoryStore());
 		resolver = new BaseFederatedServiceResolver() {
