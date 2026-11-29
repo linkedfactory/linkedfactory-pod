@@ -1,0 +1,83 @@
+= KVIN store benchmarks
+:description: Run the JMH benchmarks of the KVIN stores and their URI-ID stores.
+
+The JMH benchmarks in `bundles/io.github.linkedfactory.core/src/test/java/io/github/linkedfactory/core/kvin/benchmark/` measure the KVIN stores directly, without the service.
+Each benchmark class has a `main` method that takes the usual JMH arguments.
+
+[cols=",",options="header",]
+|===
+|Benchmark |Measures
+|`KvinWriteReadBenchmark` |Write throughput and read latency of `KvinLevelDb` and `KvinIceberg`, with 1,000,000 preloaded values
+|`KvinThemeBenchmark` |A SPARQL query and a fetch of one item, for the themes `process`, `machine`, and `sensors`, on LevelDB, Iceberg, and `KvinPartitioned` with memtable hot stores
+|`IdStoreBenchmark` |Creating URI-IDs and looking them up, in `LevelDbIdStore` and `IcebergIdStore` with and without a local copy of the mappings
+|===
+
+== Run
+
+From `bundles/io.github.linkedfactory.core`, compile the tests and write the test classpath to a file:
+
+[source,sh]
+----
+mvn test-compile
+mvn dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile=target/benchmark-classpath.txt
+----
+
+Run a benchmark class, for example `IdStoreBenchmark`, and write its results to a CSV file:
+
+[source,sh]
+----
+java -cp target/test-classes:target/classes:$(cat target/benchmark-classpath.txt) \
+  io.github.linkedfactory.core.kvin.benchmark.IdStoreBenchmark \
+  -rf csv -rff target/ids.csv
+----
+
+Select store types and themes with `-p`, and shorten the iterations with `-w` and `-r`:
+
+[source,sh]
+----
+java -cp target/test-classes:target/classes:$(cat target/benchmark-classpath.txt) \
+  io.github.linkedfactory.core.kvin.benchmark.KvinThemeBenchmark \
+  -p store=leveldb,partitioned -p theme=process
+----
+
+`KvinThemeBenchmark` has the store types `leveldb`, `iceberg`, `partitioned` (all values in the hot store), `partitionedArchived` (all values in the archive), and `partitionedMixed` (the older half of the values in the archive).
+`IdStoreBenchmark` has the store types `leveldb`, `iceberg`, and `icebergCopy`, which is `IcebergIdStore` with a local copy of the mappings, as `KvinPartitioned` uses it.
+
+== URI-ID store results
+
+Each trial of `IdStoreBenchmark` starts with 100,000 item URIs.
+
+[cols=",",options="header",]
+|===
+|Benchmark |Measures
+|`create` |Creating the IDs of 1000 new URIs and flushing them, per batch
+|`lookupCached` |Looking up the ID of a URI that is cached
+|`lookupCold` |Looking up the IDs of 100 URIs one by one after opening the store again, per URI
+|`lookupColdBatch` |Looking up the IDs of 100 URIs with one call after opening the store again, per URI
+|`uriCold` |Looking up the URIs of 100 IDs one by one after opening the store again, per ID
+|===
+
+An example run with `-w 2s -r 3s`:
+
+[source,text]
+----
+Benchmark                             (store)  Mode  Cnt      Score      Error  Units
+IdStoreBenchmark.create               leveldb  avgt    5     14.157 ±    4.718  ms/op
+IdStoreBenchmark.create               iceberg  avgt    5     86.736 ±   32.313  ms/op
+IdStoreBenchmark.create           icebergCopy  avgt    5     99.458 ±   17.501  ms/op
+IdStoreBenchmark.lookupCached         leveldb  avgt    5      2.585 ±    0.575  us/op
+IdStoreBenchmark.lookupCached         iceberg  avgt    5      1.167 ±    0.058  us/op
+IdStoreBenchmark.lookupCached     icebergCopy  avgt    5      1.167 ±    0.083  us/op
+IdStoreBenchmark.lookupCold           leveldb    ss    5     54.582 ±  100.045  us/op
+IdStoreBenchmark.lookupCold           iceberg    ss    5  10132.593 ± 3864.107  us/op
+IdStoreBenchmark.lookupCold       icebergCopy    ss    5     34.717 ±   26.423  us/op
+IdStoreBenchmark.lookupColdBatch      leveldb    ss    5     87.398 ±  169.413  us/op
+IdStoreBenchmark.lookupColdBatch      iceberg    ss    5    453.763 ±  727.035  us/op
+IdStoreBenchmark.lookupColdBatch  icebergCopy    ss    5     28.855 ±   10.379  us/op
+IdStoreBenchmark.uriCold              leveldb    ss    5     61.841 ±  172.229  us/op
+IdStoreBenchmark.uriCold              iceberg    ss    5   6160.847 ± 2335.261  us/op
+IdStoreBenchmark.uriCold          icebergCopy    ss    5     35.694 ±   41.498  us/op
+----
+
+Without a local copy, a single lookup in the Iceberg tables takes milliseconds, while a lookup of many URIs with one call costs little more than a single one.
+The values are example measurements, not performance thresholds; compare runs on the same machine, together with their error intervals.

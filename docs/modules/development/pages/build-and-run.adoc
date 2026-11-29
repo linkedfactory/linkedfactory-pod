@@ -72,3 +72,4 @@ Any IDE with Java and Scala support works.
 
 * xref:development:repository-structure.adoc[] explains where the code lives.
 * xref:development:benchmarks.adoc[] measures ingestion throughput.
+* xref:development:store-benchmarks.adoc[] measures the KVIN stores and their URI-ID stores.
