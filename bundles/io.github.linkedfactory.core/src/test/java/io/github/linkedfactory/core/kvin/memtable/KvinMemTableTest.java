@@ -3,6 +3,8 @@ package io.github.linkedfactory.core.kvin.memtable;
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
 import io.github.linkedfactory.core.kvin.Record;
+import io.github.linkedfactory.core.kvin.ids.IdKind;
+import io.github.linkedfactory.core.kvin.leveldb.LevelDbIdStore;
 import io.github.linkedfactory.core.kvin.records.KvinRecord;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
@@ -50,14 +52,18 @@ public class KvinMemTableTest {
 		FileUtils.deleteDirectory(directory.toFile());
 	}
 
-	private long id(URI uri, KvinMemTable.EntryType type) {
-		return store.toId(uri, type, false, null);
+	private long id(URI uri, IdKind kind) {
+		return store.toId(uri, kind);
+	}
+
+	private boolean hasPendingIds() {
+		return store.ownIdStore.hasPendingIds();
 	}
 
 	private int count(URI item, URI context) {
-		return store.tableFiles.fetch(id(item, KvinMemTable.EntryType.SubjectToId),
-				id(property, KvinMemTable.EntryType.PropertyToId),
-				id(context, KvinMemTable.EntryType.ContextToId), 100).toList().size();
+		return store.tableFiles.fetch(id(item, IdKind.ITEM),
+				id(property, IdKind.PROPERTY),
+				id(context, IdKind.CONTEXT), 100).toList().size();
 	}
 
 	@Test
@@ -83,8 +89,8 @@ public class KvinMemTableTest {
 		// null selects the default context
 		assertEquals(1, store.delete((URI) null));
 		assertEquals(0, count(item, Kvin.DEFAULT_CONTEXT));
-		assertEquals(List.of(), store.tableFiles.properties(id(item, KvinMemTable.EntryType.SubjectToId),
-				id(Kvin.DEFAULT_CONTEXT, KvinMemTable.EntryType.ContextToId)).toList());
+		assertEquals(List.of(), store.tableFiles.properties(id(item, IdKind.ITEM),
+				id(Kvin.DEFAULT_CONTEXT, IdKind.CONTEXT)).toList());
 	}
 
 	@Test
@@ -152,7 +158,7 @@ public class KvinMemTableTest {
 		assertEquals(1, count(item, contextB));
 		// the records left in the queue by the failed put are not written by the next put
 		assertEquals(0, count(URIs.createURI("http://example.org/item1"), contextA));
-		assertTrue(store.pendingIds.isEmpty());
+		assertFalse(hasPendingIds());
 	}
 
 	@Test
@@ -161,7 +167,7 @@ public class KvinMemTableTest {
 		store.async = false;
 		var e = assertThrows(UncheckedIOException.class, () -> store.put(tuples(contextA, 10)));
 		assertEquals("Disk full", e.getCause().getMessage());
-		assertTrue(store.pendingIds.isEmpty());
+		assertFalse(hasPendingIds());
 	}
 
 	@Test
@@ -171,25 +177,25 @@ public class KvinMemTableTest {
 		store.close();
 
 		store = new KvinMemTable(directory);
-		assertNotEquals(-1, id(item, KvinMemTable.EntryType.SubjectToId));
+		assertNotEquals(-1, id(item, IdKind.ITEM));
 	}
 
 	@Test
 	public void keepsOnlyUnwrittenIdsPending() throws IOException {
-		int count = 3 * KvinMemTable.MAX_PENDING_IDS;
+		int count = 3 * LevelDbIdStore.MAX_PENDING_IDS;
 		List<KvinTuple> tuples = new ArrayList<>(tuples(contextA, count));
 		// the same item in a later ID batch of the put reuses the written ID
 		tuples.add(new KvinTuple(contextA, URIs.createURI("http://example.org/item0"), property, 2, 0, 1));
 		store.put(tuples);
 
-		assertTrue(store.pendingIds.isEmpty());
+		assertFalse(hasPendingIds());
 		assertTrue(store.uriToIdCache.size() <= 20_000);
 		assertEquals(2, count(URIs.createURI("http://example.org/item0"), contextA));
 		store.close();
 
 		store = new KvinMemTable(directory);
 		for (int i = 0; i < count; i++) {
-			assertNotEquals(-1, id(URIs.createURI("http://example.org/item" + i), KvinMemTable.EntryType.SubjectToId));
+			assertNotEquals(-1, id(URIs.createURI("http://example.org/item" + i), IdKind.ITEM));
 		}
 	}
 
@@ -237,8 +243,8 @@ public class KvinMemTableTest {
 				new KvinTuple(contextA, item, otherProperty, 2, 0, 4));
 
 		List<KvinTuple> tuples = store.fetch(item, null, contextA, 1).toList();
-		// ordered by property URI
-		assertEquals(List.of(otherProperty, property), tuples.stream().map(t -> t.property).toList());
+		// ordered by property ID, in the order in which the properties were first written
+		assertEquals(List.of(property, otherProperty), tuples.stream().map(t -> t.property).toList());
 		assertEquals(List.of(2L, 2L), times(tuples));
 		assertEquals(4, store.fetch(item, null, contextA, 0).toList().size());
 	}

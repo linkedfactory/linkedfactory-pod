@@ -6,11 +6,12 @@ import io.github.linkedfactory.core.kvin.KvinListener;
 import io.github.linkedfactory.core.kvin.KvinTuple;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIceberg;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIcebergOptions;
+import io.github.linkedfactory.core.kvin.ids.IdKind;
+import io.github.linkedfactory.core.kvin.ids.IdStore;
 import io.github.linkedfactory.core.kvin.util.AggregatingIterator;
 import net.enilink.commons.iterator.IExtendedIterator;
 import net.enilink.commons.iterator.NiceIterator;
 import net.enilink.commons.iterator.WrappedIterator;
-import net.enilink.commons.util.Pair;
 import net.enilink.komma.core.URI;
 import org.apache.commons.io.FileUtils;
 import org.eclipse.rdf4j.common.concurrent.locks.Lock;
@@ -59,6 +60,8 @@ public class KvinPartitioned implements Kvin {
 	protected final HotStore.Factory hotStoreFactory;
 	protected volatile HotStore hotStore, hotStoreArchive;
 	protected Kvin archiveStore;
+	// the URI-ID mappings of the archive, or null if it has none
+	protected IdStore sharedIds;
 	// the size in bytes at which the hot store is archived, 0 for no limit
 	protected final long maxHotStoreSize;
 	// time after a failed archival before a full hot store starts the next one
@@ -130,16 +133,22 @@ public class KvinPartitioned implements Kvin {
 		this.maxHotStoreSize = maxHotStoreSize;
 		this.archiveInterval = archiveInterval;
 		this.archiveLocation = archiveOptions.location();
-		openHotStores();
 		try {
 			archiveStore = createArchiveStore(archiveOptions.toBuilder().cleanUpInterval(null).build());
 		} catch (RuntimeException e) {
-			// releases the LevelDB locks, so that the store can be opened again
-			hotStore.close();
-			if (hotStoreArchive != null) {
-				hotStoreArchive.close();
-			}
 			archiver.shutdown();
+			throw e;
+		}
+		// the hot stores may use the URI-IDs of the archive, so that their values have the same IDs
+		sharedIds = archiveStore instanceof KvinIceberg iceberg ? iceberg.getIdStore() : null;
+		try {
+			openHotStores();
+		} catch (IOException | RuntimeException e) {
+			try {
+				archiveStore.close();
+			} finally {
+				archiver.shutdown();
+			}
 			throw e;
 		}
 		scheduleCyclicArchival();
@@ -173,11 +182,11 @@ public class KvinPartitioned implements Kvin {
 		}
 		hotStorePath = directories.get(directories.lastKey());
 		Files.createDirectories(hotStorePath.toPath());
-		hotStore = hotStoreFactory.open(hotStorePath);
+		hotStore = hotStoreFactory.open(hotStorePath, sharedIds);
 		if (directories.size() == 2) {
 			try {
 				hotStoreArchivePath = directories.get(directories.firstKey());
-				hotStoreArchive = hotStoreFactory.open(hotStoreArchivePath);
+				hotStoreArchive = hotStoreFactory.open(hotStoreArchivePath, sharedIds);
 			} catch (IOException | RuntimeException e) {
 				hotStore.close();
 				throw e;
@@ -423,7 +432,7 @@ public class KvinPartitioned implements Kvin {
 		HotStore newStore;
 		try {
 			Files.createDirectories(newPath.toPath());
-			newStore = hotStoreFactory.open(newPath);
+			newStore = hotStoreFactory.open(newPath, sharedIds);
 		} catch (IOException | RuntimeException e) {
 			FileUtils.deleteQuietly(newPath);
 			throw e;
@@ -468,49 +477,103 @@ public class KvinPartitioned implements Kvin {
 		return fetch(List.of(item),	properties, context, end, begin, limit, interval, op);
 	}
 
+	/**
+	 * Fetches the values of the hot stores and the archive and merges them into one sequence
+	 * per series of item and property, newest first. Of values with the same time and sequence
+	 * number in several stores, the value of the newest store is returned: of the hot store,
+	 * then of the hot store that is archived, then of the archive.
+	 * <p>
+	 * The merge requires that all stores return the series in the same order. If the hot
+	 * stores use the IDs of the archive, the series are ordered by the IDs of item and
+	 * property, like in the archive. Otherwise, the stores return the series in different
+	 * orders, and values of a series that is split between the stores may be returned in
+	 * several parts.
+	 */
 	protected IExtendedIterator<KvinTuple> fetchInternal(List<URI> items, List<URI> properties, URI context, long end, long begin, long limit) {
 		Lock readLock = readLock();
+		try {
+			List<Kvin> stores = new ArrayList<>();
+			stores.add(hotStore);
+			if (hotStoreArchive != null) {
+				stores.add(hotStoreArchive);
+			}
+			stores.add(archiveStore);
+			boolean sharedOrder = sharedIds != null && hotStore.sharedIdStore() == sharedIds
+					&& (hotStoreArchive == null || hotStoreArchive.sharedIdStore() == sharedIds);
+			if (!sharedOrder) {
+				return merge(stores, items, properties, context, end, begin, limit, LEGACY_ORDER, readLock);
+			}
+
+			Map<URI, Long> itemIds = sharedIds.getIds(items, IdKind.ITEM, false);
+			// the stores have no values of items without IDs
+			List<URI> sortedItems = items.stream().distinct().filter(itemIds::containsKey)
+					.sorted(Comparator.comparingLong(itemIds::get)).toList();
+			Map<URI, Long> propertyIds = new HashMap<>(sharedIds.getIds(properties, IdKind.PROPERTY, false));
+			List<URI> sortedProperties = properties.stream().distinct().filter(propertyIds::containsKey)
+					.sorted(Comparator.comparingLong(propertyIds::get)).toList();
+			if (sortedItems.isEmpty() || !properties.isEmpty() && sortedProperties.isEmpty()) {
+				readLock.release();
+				return NiceIterator.emptyIterator();
+			}
+			Comparator<KvinTuple> order = Comparator.<KvinTuple>comparingLong(t -> itemIds.get(t.item))
+					.thenComparingLong(t -> propertyIds.computeIfAbsent(t.property,
+							p -> sharedIds.getId(p, IdKind.PROPERTY, false)))
+					.thenComparing(SERIES_ORDER);
+			return merge(stores, sortedItems, sortedProperties, context, end, begin, limit, order, readLock);
+		} catch (RuntimeException e) {
+			readLock.release();
+			throw e;
+		}
+	}
+
+	/**
+	 * The order of the values of one series: by descending time and sequence number.
+	 */
+	static final Comparator<KvinTuple> SERIES_ORDER = (a, b) -> {
+		int diff = Long.compare(b.time, a.time);
+		return diff != 0 ? diff : Integer.compare(b.seqNr, a.seqNr);
+	};
+
+	/**
+	 * The order of hot stores without the IDs of the archive.
+	 */
+	static final Comparator<KvinTuple> LEGACY_ORDER = (a, b) -> {
+		int diff = a.property.equals(b.property) ? 0 : a.toString().compareTo(b.toString());
+		return diff != 0 ? diff : SERIES_ORDER.compare(a, b);
+	};
+
+	/**
+	 * Merges the values that the stores return in the given order. Releases the read lock
+	 * when the result is closed or exhausted.
+	 */
+	private IExtendedIterator<KvinTuple> merge(List<Kvin> stores, List<URI> items, List<URI> properties,
+	                                           URI context, long end, long begin, long limit,
+	                                           Comparator<KvinTuple> order, Lock readLock) {
+		// the next value of a store; of equal values, the one of the newest store comes first
+		record Head(KvinTuple tuple, IExtendedIterator<KvinTuple> rest, int store) {
+		}
 		return new NiceIterator<>() {
-			final PriorityQueue<Pair<KvinTuple, IExtendedIterator<KvinTuple>>> nextTuples = new PriorityQueue<>(
-					Comparator.comparing(Pair::getFirst, (a, b) -> {
-						int diff = a.property.equals(b.property) ? 0 : a.toString().compareTo(b.toString());
-						if (diff != 0) {
-							return diff;
-						}
-						diff = Long.compare(a.time, b.time);
-						if (diff != 0) {
-							// time is reverse
-							return -diff;
-						}
-						diff = Integer.compare(a.seqNr, b.seqNr);
-						if (diff != 0) {
-							// seqNr is reverse
-							return -diff;
-						}
-						return 0;
-					}));
+			final PriorityQueue<Head> nextTuples = new PriorityQueue<>(
+					Comparator.comparing(Head::tuple, order).thenComparingInt(Head::store));
 			long propertyValueCount;
 			KvinTuple prevTuple, nextTuple;
-			boolean closed;
+			boolean initialized, closed;
 
 			@Override
 			public boolean hasNext() {
 				if (nextTuple != null) {
 					return true;
 				}
-				if (prevTuple == null) {
-					// this is the case if the iterator is not yet initialized
-					List<Kvin> stores = new ArrayList<>();
-					stores.add(hotStore);
-					if (hotStoreArchive != null) {
-						stores.add(hotStoreArchive);
-					}
-					stores.add(archiveStore);
-					for (Kvin store : stores) {
-						IExtendedIterator<KvinTuple> storeTuples = store.fetch(items, properties, context, end, begin,
-								limit, 0L, null);
+				if (closed) {
+					return false;
+				}
+				if (!initialized) {
+					initialized = true;
+					for (int i = 0; i < stores.size(); i++) {
+						IExtendedIterator<KvinTuple> storeTuples = stores.get(i).fetch(items, properties, context, end,
+								begin, limit, 0L, null);
 						if (storeTuples.hasNext()) {
-							nextTuples.add(new Pair<>(storeTuples.next(), storeTuples));
+							nextTuples.add(new Head(storeTuples.next(), storeTuples, i));
 						} else {
 							storeTuples.close();
 						}
@@ -518,36 +581,29 @@ public class KvinPartitioned implements Kvin {
 				}
 
 				while (nextTuple == null && !nextTuples.isEmpty()) {
-					var min = nextTuples.poll();
-					var candidate = min.getFirst();
+					Head min = nextTuples.poll();
+					KvinTuple candidate = min.tuple();
 
 					boolean isDuplicate = false;
 					if (prevTuple == null ||
 							!candidate.property.equals(prevTuple.property) ||
 							!candidate.item.equals(prevTuple.item)) {
-						propertyValueCount = 1;
+						propertyValueCount = 0;
 					} else {
 						// omit duplicates in terms of id, time, and seqNr
 						isDuplicate = prevTuple.time == candidate.time && prevTuple.seqNr == candidate.seqNr;
 					}
 
-					if (min.getSecond().hasNext()) {
-						nextTuples.add(new Pair<>(min.getSecond().next(), min.getSecond()));
+					if (min.rest().hasNext()) {
+						nextTuples.add(new Head(min.rest().next(), min.rest(), min.store()));
 					} else {
-						min.getSecond().close();
+						min.rest().close();
 					}
 
-					// omit duplicates
-					if (isDuplicate) {
+					// omit duplicates, and the values of a series after its limit
+					if (isDuplicate || limit != 0 && propertyValueCount >= limit) {
 						continue;
 					}
-
-					// skip properties if limit is reached
-					if (limit != 0 && propertyValueCount > limit) {
-						continue;
-					}
-
-					prevTuple = nextTuple;
 					nextTuple = candidate;
 					propertyValueCount++;
 				}
@@ -577,9 +633,9 @@ public class KvinPartitioned implements Kvin {
 					try {
 						while (!nextTuples.isEmpty()) {
 							try {
-								nextTuples.poll().getSecond().close();
+								nextTuples.poll().rest().close();
 							} catch (Exception e) {
-								// TODO log exception
+								log.warn("Closing the values of a store failed", e);
 							}
 						}
 					} finally {

@@ -157,7 +157,7 @@ public class KvinPartitionedMemTableTest {
 		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 2, 2.0));
 
 		assertEquals(List.of(1L, 2L), times(values));
-		// each hot store has its own IDs, so a new hot store reports its items again
-		assertEquals(List.of(ITEM, ITEM), items);
+		// the hot stores use the IDs of the archive, so a new hot store does not report the item again
+		assertEquals(List.of(ITEM), items);
 	}
 }

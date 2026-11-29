@@ -15,6 +15,7 @@
  */
 package io.github.linkedfactory.core.kvin;
 
+import io.github.linkedfactory.core.kvin.leveldb.EntryType;
 import io.github.linkedfactory.core.kvin.leveldb.KvinLevelDb;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
@@ -109,6 +110,10 @@ public class KvinLevelDbTest extends KvinTestBase {
 		}
 	}
 
+	static List<Long> nextIds(KvinLevelDb store) {
+		return Arrays.stream(EntryType.values()).map(store.getOwnIdStore()::nextId).toList();
+	}
+
 	@Test
 	public void testIds() {
 		int points = 100;
@@ -123,12 +128,12 @@ public class KvinLevelDbTest extends KvinTestBase {
 			}
 		}
 
-		List<Long> nextIds = Arrays.stream(((KvinLevelDb) store).nextIds).map(AtomicLong::get).toList();
+		List<Long> nextIds = nextIds((KvinLevelDb) store);
 
 		// close and re-open store
 		recreateStore();
 
-		List<Long> nextIdsLoaded = Arrays.stream(((KvinLevelDb) store).nextIds).map(AtomicLong::get).toList();
+		List<Long> nextIdsLoaded = nextIds((KvinLevelDb) store);
 		assertEquals(nextIds, nextIdsLoaded);
 	}
 
@@ -141,7 +146,7 @@ public class KvinLevelDbTest extends KvinTestBase {
 		store.put(new KvinTuple(ctx, item, valueProperty, 100, 1),
 				new KvinTuple(ctx, item, valueProperty, 200, 2),
 				new KvinTuple(ctx, otherItem, valueProperty, 100, 3));
-		byte[] valueId = db.toId(item, valueProperty, ctx, false, null);
+		byte[] valueId = db.toId(item, valueProperty, ctx, false);
 
 		// delete all values of the item and property
 		assertEquals(2, store.delete(item, valueProperty, ctx, Long.MAX_VALUE, 0));
@@ -157,11 +162,11 @@ public class KvinLevelDbTest extends KvinTestBase {
 		// the IDs of item, context and property are kept and reused, also after re-opening the store
 		recreateStore();
 		db = (KvinLevelDb) store;
-		assertArrayEquals(valueId, db.toId(item, valueProperty, ctx, false, null));
+		assertArrayEquals(valueId, db.toId(item, valueProperty, ctx, false));
 
 		store.put(new KvinTuple(ctx, item, valueProperty, 400, 5));
 		assertEquals(List.of(new KvinTuple(ctx, item, valueProperty, 400, 5)), fetched(item, valueProperty, ctx));
-		assertArrayEquals(valueId, db.toId(item, valueProperty, ctx, false, null));
+		assertArrayEquals(valueId, db.toId(item, valueProperty, ctx, false));
 	}
 
 	private List<KvinTuple> fetched(URI item, URI property, URI context) {

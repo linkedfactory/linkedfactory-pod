@@ -5,6 +5,7 @@ import io.github.linkedfactory.core.kvin.KvinTuple;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
 import org.apache.commons.io.FileUtils;
+import io.github.linkedfactory.core.kvin.iceberg.IcebergIdStore;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -20,6 +21,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
 
 /**
  * Tests the archival methods of both types of hot stores.
@@ -34,26 +36,41 @@ public class HotStoreTest {
 
 	@Parameterized.Parameters(name = "{0}")
 	public static List<Object[]> factories() {
-		return List.of(new Object[]{"LevelDB", HotStore.LEVELDB}, new Object[]{"MemTable", HotStore.MEMTABLE});
+		return List.of(new Object[]{"LevelDB", HotStore.LEVELDB, false},
+				new Object[]{"LevelDB with the IDs of an archive", HotStore.LEVELDB, true},
+				new Object[]{"MemTable", HotStore.MEMTABLE, false},
+				new Object[]{"MemTable with the IDs of an archive", HotStore.MEMTABLE, true});
 	}
 
 	final HotStore.Factory factory;
+	final boolean archiveIds;
 	File directory;
+	IcebergIdStore ids;
 	HotStore store;
 
-	public HotStoreTest(String name, HotStore.Factory factory) {
+	public HotStoreTest(String name, HotStore.Factory factory, boolean archiveIds) {
 		this.factory = factory;
+		this.archiveIds = archiveIds;
 	}
 
 	@Before
 	public void setup() throws IOException {
 		directory = Files.createTempDirectory("hotStore").toFile();
-		store = factory.open(directory);
+		if (archiveIds) {
+			ids = new IcebergIdStore(new File(directory, "archive").toString());
+		}
+		File hot = new File(directory, "hot");
+		Files.createDirectories(hot.toPath());
+		store = factory.open(hot, ids);
+		assertSame(ids, store.sharedIdStore());
 	}
 
 	@After
 	public void cleanup() throws IOException {
 		store.close();
+		if (ids != null) {
+			ids.close();
+		}
 		FileUtils.deleteDirectory(directory);
 	}
 

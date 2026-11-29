@@ -24,6 +24,8 @@ import io.github.linkedfactory.core.kvin.KvinException;
 import io.github.linkedfactory.core.kvin.KvinListener;
 import io.github.linkedfactory.core.kvin.KvinTuple;
 import io.github.linkedfactory.core.kvin.Record;
+import io.github.linkedfactory.core.kvin.ids.IdKind;
+import io.github.linkedfactory.core.kvin.ids.IdStore;
 import io.github.linkedfactory.core.kvin.util.AggregatingIterator;
 import io.github.linkedfactory.core.kvin.util.Values;
 import io.github.linkedfactory.core.kvin.util.Varint;
@@ -46,19 +48,25 @@ import java.io.IOException;
 import java.lang.reflect.Array;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -69,8 +77,12 @@ import static org.iq80.leveldb.impl.Iq80DBFactory.factory;
  * <p>
  * The keys of the values database start with the context ID, followed by the IDs of
  * item and property, so that all values of a context are stored next to each other.
- * The layout is identified by {@link #FORMAT_VERSION}, which is stored in the ids database.
- * A store without this marker or with another version cannot be opened.
+ * The layout is identified by {@link #FORMAT_VERSION}. A store without this marker or with
+ * another version cannot be opened.
+ * <p>
+ * The URI-ID mappings are kept in the ids database of the store, together with the format
+ * version, or in an external {@link IdStore}; the format version is then kept in the file
+ * {@value #EXTERNAL_IDS_FORMAT_FILE}.
  */
 public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 	/**
@@ -83,6 +95,16 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 	 * The key of the format version in the ids database. The prefix 0 is not used by any {@link EntryType}.
 	 */
 	static final byte[] FORMAT_VERSION_KEY = "\0formatVersion".getBytes(StandardCharsets.UTF_8);
+
+	/**
+	 * The file with the format version of a store with an external ID store.
+	 */
+	static final String EXTERNAL_IDS_FORMAT_FILE = "format-external-ids";
+
+	/**
+	 * Number of tuples of a put whose IDs are looked up together.
+	 */
+	static final int ID_BATCH_SIZE = 4096;
 
 	private static final int DELETE_BATCH_SIZE = 100000;
 	private static final int MAX_VALUES_BATCH_SIZE = 1000000;
@@ -101,34 +123,83 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 
 	protected final Striped<ReadWriteLock> locks = Striped.readWriteLock(64);
 
-	protected final AtomicInteger activeWrites = new AtomicInteger(0);
-	protected final Cache<UriKey, byte[]> uriToIdCacheWrite = CacheBuilder.newBuilder().build();
+	// IDs never change, so the caches are never invalidated
 	protected final Cache<UriKey, byte[]> uriToIdCache = CacheBuilder.newBuilder().maximumSize(20000).build();
 	protected final Cache<ScpKey, byte[]> scpToIdCache = CacheBuilder.newBuilder().maximumSize(20000).build();
 
-	protected final DB ids;
+	// the URI-ID mappings, and the own mappings unless they are external
+	protected final IdStore idStore;
+	protected final LevelDbIdStore ownIds;
 	protected final DB values;
 	protected final Set<KvinListener> listeners = new CopyOnWriteArraySet<>();
 
-	public final AtomicLong[] nextIds;
+	// with an external ID store, the items with values in this store by URI, for descendants();
+	// items whose values are deleted are kept
+	private final ConcurrentSkipListMap<String, byte[]> itemsByUri = new ConcurrentSkipListMap<>();
+	private final Set<URI> indexedItems = ConcurrentHashMap.newKeySet();
 
+	/**
+	 * Opens the store in the given directory with its own URI-ID mappings, creating it if
+	 * required.
+	 */
 	public KvinLevelDb(File path) {
-		DB openedIds = null;
+		this(path, null);
+	}
+
+	/**
+	 * Opens the store in the given directory, creating it if required, with the URI-ID
+	 * mappings of the given ID store. The store creates the IDs of new URIs in the ID store and
+	 * flushes it before a put returns, but does not close it. Several stores may share an ID
+	 * store, so that their values have the same IDs. URIs that values refer to get the IDs of
+	 * items. Without an ID store, the store keeps its own mappings in its directory.
+	 * <p>
+	 * A directory is always opened in the same way: with own mappings, or with the external
+	 * ID store it was written with.
+	 *
+	 * @throws KvinException if the directory has own mappings and an ID store is given, or if
+	 *                       it was written with an external ID store and none is given
+	 */
+	public KvinLevelDb(File path, IdStore idStore) {
+		File idsDirectory = new File(path, "ids");
+		File externalFormat = new File(path, EXTERNAL_IDS_FORMAT_FILE);
+		if (idStore != null && idsDirectory.exists()) {
+			executor.shutdown();
+			throw new KvinException("The LevelDB store at " + path + " has its own URI-ID mappings");
+		}
+		if (idStore == null && externalFormat.exists()) {
+			executor.shutdown();
+			throw new KvinException("The LevelDB store at " + path + " was written with an external ID store");
+		}
+		LevelDbIdStore openedIds = null;
 		DB openedValues = null;
 		try {
-			openedIds = factory.open(new File(path, "ids"), createOptions(false));
+			if (idStore == null) {
+				openedIds = new LevelDbIdStore(idsDirectory, createOptions(false));
+			}
 			openedValues = factory.open(new File(path, "values"), createOptions(true));
-			checkFormatVersion(path, openedIds, openedValues);
+			if (openedIds != null) {
+				checkFormatVersion(path, openedIds.db(), openedValues);
+			} else {
+				checkFormatVersion(path, externalFormat, openedValues);
+			}
 		} catch (IOException | RuntimeException e) {
 			closeQuietly(openedValues, e);
-			closeQuietly(openedIds, e);
+			if (openedIds != null) {
+				try {
+					openedIds.close();
+				} catch (RuntimeException closeFailure) {
+					e.addSuppressed(closeFailure);
+				}
+			}
 			executor.shutdown();
 			throw e instanceof KvinException ke ? ke : new KvinException(e);
 		}
-		ids = openedIds;
+		this.ownIds = openedIds;
+		this.idStore = idStore != null ? idStore : openedIds;
 		values = openedValues;
-		nextIds = Arrays.stream(readNextIds(List.of(EntryType.SubjectToId, EntryType.PropertyToId,
-				EntryType.ContextToId, EntryType.ResourceToId))).mapToObj(AtomicLong::new).toArray(AtomicLong[]::new);
+		if (ownIds == null) {
+			indexItems();
+		}
 	}
 
 	/**
@@ -143,16 +214,44 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 				throw new KvinException("The LevelDB store at " + path + " has no format version. "
 						+ "It was created by an earlier version and has to be recreated.");
 			}
-			byte[] bytes = new byte[Integer.BYTES];
-			ByteBuffer.wrap(bytes).order(BYTE_ORDER).putInt(FORMAT_VERSION);
-			ids.put(FORMAT_VERSION_KEY, bytes, new WriteOptions().sync(true));
+			ids.put(FORMAT_VERSION_KEY, formatVersionBytes(), new WriteOptions().sync(true));
 		} else {
-			int version = versionBytes.length == Integer.BYTES ?
-					ByteBuffer.wrap(versionBytes).order(BYTE_ORDER).getInt() : -1;
-			if (version != FORMAT_VERSION) {
-				throw new KvinException("The LevelDB store at " + path + " has the unsupported format version "
-						+ version + ", expected " + FORMAT_VERSION + ".");
+			checkFormatVersion(path, versionBytes);
+		}
+	}
+
+	/**
+	 * Writes the format version of a store with an external ID store to the given file, or
+	 * verifies it.
+	 */
+	private static void checkFormatVersion(File path, File file, DB values) throws IOException {
+		if (!file.exists()) {
+			if (!isEmpty(values)) {
+				throw new KvinException("The LevelDB store at " + path + " has no format version. "
+						+ "It was created by an earlier version and has to be recreated.");
 			}
+			try (FileChannel channel = FileChannel.open(file.toPath(), StandardOpenOption.CREATE_NEW,
+					StandardOpenOption.WRITE)) {
+				channel.write(ByteBuffer.wrap(formatVersionBytes()));
+				channel.force(true);
+			}
+		} else {
+			checkFormatVersion(path, Files.readAllBytes(file.toPath()));
+		}
+	}
+
+	private static byte[] formatVersionBytes() {
+		byte[] bytes = new byte[Integer.BYTES];
+		ByteBuffer.wrap(bytes).order(BYTE_ORDER).putInt(FORMAT_VERSION);
+		return bytes;
+	}
+
+	private static void checkFormatVersion(File path, byte[] versionBytes) {
+		int version = versionBytes.length == Integer.BYTES ?
+				ByteBuffer.wrap(versionBytes).order(BYTE_ORDER).getInt() : -1;
+		if (version != FORMAT_VERSION) {
+			throw new KvinException("The LevelDB store at " + path + " has the unsupported format version "
+					+ version + ", expected " + FORMAT_VERSION + ".");
 		}
 	}
 
@@ -171,6 +270,21 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 				cause.addSuppressed(e);
 			}
 		}
+	}
+
+	/**
+	 * Returns true if the directory has the URI-ID mappings of a store that was opened
+	 * without an external ID store.
+	 */
+	public static boolean hasOwnIds(File path) {
+		return new File(path, "ids").exists();
+	}
+
+	/**
+	 * Returns the own URI-ID mappings, or null if the store uses an external ID store.
+	 */
+	public LevelDbIdStore getOwnIdStore() {
+		return ownIds;
 	}
 
 	// open the LevelDB instance
@@ -205,127 +319,208 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 		return listeners.remove(listener);
 	}
 
-	private long nextId(EntryType entryType) {
-		return nextIds[entryType.index()].getAndIncrement();
+	/**
+	 * The kind of IDs in an external ID store for the given type of mapping.
+	 */
+	private static IdKind kind(EntryType entryType) {
+		return switch (entryType) {
+			case SubjectToId, ResourceToId -> IdKind.ITEM;
+			case PropertyToId -> IdKind.PROPERTY;
+			case ContextToId -> IdKind.CONTEXT;
+		};
 	}
 
-	protected long[] readNextIds(List<EntryType> entryTypes) {
-		long[] result = new long[entryTypes.size()];
-		// default id is 1
-		Arrays.fill(result, 1);
-
-		DBIterator it = ids.iterator();
-		try {
-			byte[] idPrefix = new byte[2];
-			idPrefix[1] = (byte) 0xFF;
-			for (EntryType t : entryTypes) {
-				idPrefix[0] = (byte) t.reverse();
-				it.seek(idPrefix);
-				if (it.hasPrev()) {
-					Map.Entry<byte[], byte[]> pref = it.peekPrev();
-					if (pref.getKey()[0] == (byte) t.reverse()) {
-						result[t.index()] = Varint.readUnsigned(ByteBuffer.wrap(pref.getKey()), 1) + 1L;
-					}
-				}
-			}
-		} finally {
-			it.close();
-		}
-		return result;
+	private long lookupId(URI uri, EntryType entryType, boolean create) {
+		return ownIds != null ? ownIds.getId(uri, entryType, create) : idStore.getId(uri, kind(entryType), create);
 	}
 
-	public byte[] uriKey(byte prefix, URI uri) {
-		byte[] uriBytes = uri.toString().getBytes(StandardCharsets.UTF_8);
-		// append 0 after the uri to ensure that it is not a prefix of another string
-		byte[] key = new byte[uriBytes.length + 2];
-		key[0] = prefix;
-		System.arraycopy(uriBytes, 0, key, 1, uriBytes.length);
-		return key;
+	private static byte[] idBytes(long id) {
+		byte[] bytes = new byte[Varint.calcLengthUnsigned(id)];
+		Varint.writeUnsigned(bytes, 0, id);
+		return bytes;
 	}
 
-	public byte[] idKey(byte prefix, byte[] id) {
-		byte[] key = new byte[id.length + 1];
-		key[0] = prefix;
-		System.arraycopy(id, 0, key, 1, id.length);
-		return key;
-	}
-
-	protected byte[] toId(URI uri, EntryType entryType, boolean generate, WriteBatch writeBatch) {
+	/**
+	 * Returns the ID of the URI, or null if it has none and <code>generate</code> is false.
+	 * New IDs are written by {@link #flushIds()}.
+	 */
+	protected byte[] toId(URI uri, EntryType entryType, boolean generate) {
 		UriKey cacheKey = new UriKey(uri.toString(), entryType.id());
 		byte[] idBytes = uriToIdCache.getIfPresent(cacheKey);
-		if (idBytes == null) {
-			byte[] key = uriKey((byte) entryType.id(), uri);
-			idBytes = ids.get(key);
-			if (idBytes == null && generate) {
-				ReentrantReadWriteLock lock = lockFor(uri);
-				boolean hadReadLock = acquireWriteLock(lock);
-				try {
-					idBytes = ids.get(key);
-					if (idBytes == null) {
-						idBytes = uriToIdCacheWrite.getIfPresent(cacheKey);
-					}
-					if (idBytes == null) {
-						long id = nextId(entryType);
-						idBytes = new byte[Varint.calcLengthUnsigned(id)];
-						Varint.writeUnsigned(idBytes, 0, id);
-
-						WriteBatch batch = writeBatch == null ? ids.createWriteBatch() : writeBatch;
-
-						// add forward mapping
-						batch.put(key, idBytes);
-						// add reverse mapping
-						byte[] idKeyBytes = idKey((byte) entryType.reverse(), idBytes);
-						batch.put(idKeyBytes, uri.toString().getBytes(StandardCharsets.UTF_8));
-
-						// Ensure that writes to the id database are always synced to disk.
-						// As ids are subject to fewer changes the pages may only
-						// be flushed with large delays to disk which may cause data loss.
-						if (batch != writeBatch) {
-							try {
-								ids.write(batch, new WriteOptions().sync(true));
-							} finally {
-								closeUnchecked(batch);
-							}
-						} else {
-							uriToIdCacheWrite.put(cacheKey, idBytes);
+		if (idBytes != null) {
+			return idBytes;
+		}
+		long id = lookupId(uri, entryType, false);
+		if (id == 0 && generate) {
+			ReentrantReadWriteLock lock = lockFor(uri);
+			boolean hadReadLock = acquireWriteLock(lock);
+			try {
+				// another thread may have created the ID in the meantime
+				id = lookupId(uri, entryType, false);
+				if (id == 0) {
+					id = lookupId(uri, entryType, true);
+					if (entryType == EntryType.SubjectToId) {
+						for (KvinListener l : listeners) {
+							l.entityCreated(uri);
 						}
+					}
+				}
+			} finally {
+				releaseWriteLock(lock, hadReadLock);
+			}
+		}
+		if (id == 0) {
+			return null;
+		}
+		idBytes = idBytes(id);
+		uriToIdCache.put(cacheKey, idBytes);
+		return idBytes;
+	}
 
-						if (entryType == EntryType.SubjectToId) {
-							for (KvinListener l : listeners) {
-								l.entityCreated(uri);
-							}
+	/**
+	 * Looks up the IDs of the URIs of the tuples together and creates the missing ones, so that
+	 * the IDs of the following puts are found in the cache. An external ID store may look up
+	 * several URIs much faster than one at a time.
+	 */
+	private void resolveIds(List<KvinTuple> tuples) {
+		Set<URI> contexts = new LinkedHashSet<>(), items = new LinkedHashSet<>(), properties = new LinkedHashSet<>();
+		for (KvinTuple tuple : tuples) {
+			contexts.add(contextOrDefault(tuple.context));
+			items.add(tuple.item);
+			properties.add(tuple.property);
+		}
+		resolveIds(contexts, EntryType.ContextToId);
+		resolveIds(items, EntryType.SubjectToId);
+		resolveIds(properties, EntryType.PropertyToId);
+	}
+
+	private void resolveIds(Set<URI> uris, EntryType entryType) {
+		List<URI> missing = new ArrayList<>();
+		for (URI uri : uris) {
+			if (uriToIdCache.getIfPresent(new UriKey(uri.toString(), entryType.id())) == null) {
+				missing.add(uri);
+			}
+		}
+		if (missing.isEmpty()) {
+			return;
+		}
+		Map<URI, Long> found = new HashMap<>(lookupIds(missing, entryType, false));
+		List<URI> unknown = missing.stream().filter(uri -> !found.containsKey(uri)).toList();
+		if (!unknown.isEmpty()) {
+			if (entryType == EntryType.SubjectToId) {
+				// the locks ensure that each new item is reported once
+				List<ReentrantReadWriteLock> itemLocks = new ArrayList<>();
+				locks.bulkGet(unknown).forEach(lock -> itemLocks.add((ReentrantReadWriteLock) lock));
+				itemLocks.forEach(lock -> lock.writeLock().lock());
+				try {
+					Map<URI, Long> existing = lookupIds(unknown, entryType, false);
+					List<URI> created = unknown.stream().filter(uri -> !existing.containsKey(uri)).toList();
+					found.putAll(existing);
+					found.putAll(lookupIds(created, entryType, true));
+					for (URI item : created) {
+						for (KvinListener l : listeners) {
+							l.entityCreated(item);
 						}
 					}
 				} finally {
-					releaseWriteLock(lock, hadReadLock);
+					itemLocks.forEach(lock -> lock.writeLock().unlock());
 				}
-			}
-			if (idBytes != null) {
-				uriToIdCache.put(cacheKey, idBytes);
+			} else {
+				found.putAll(lookupIds(unknown, entryType, true));
 			}
 		}
-		return idBytes;
+		found.forEach((uri, id) -> uriToIdCache.put(new UriKey(uri.toString(), entryType.id()), idBytes(id)));
+	}
+
+	private Map<URI, Long> lookupIds(List<URI> uris, EntryType entryType, boolean create) {
+		if (uris.isEmpty()) {
+			return Map.of();
+		}
+		if (ownIds != null) {
+			Map<URI, Long> result = new HashMap<>();
+			for (URI uri : uris) {
+				long id = ownIds.getId(uri, entryType, create);
+				if (id != 0) {
+					result.put(uri, id);
+				}
+			}
+			return result;
+		}
+		return idStore.getIds(uris, kind(entryType), create);
+	}
+
+	/**
+	 * Writes the new IDs, before a put returns.
+	 */
+	private void flushIds() {
+		idStore.flush();
+	}
+
+	/**
+	 * Adds the item to the index of items by URI, if the store has an external ID store.
+	 */
+	private void indexItem(URI item) {
+		if (ownIds == null && indexedItems.add(item)) {
+			byte[] id = toId(item, EntryType.SubjectToId, false);
+			if (id != null) {
+				itemsByUri.put(item.toString(), id);
+			}
+		}
+	}
+
+	/**
+	 * Adds the items of the values database to the index of items by URI, by seeking from one
+	 * item to the next.
+	 */
+	private void indexItems() {
+		Map<Long, byte[]> itemIds = new HashMap<>();
+		try (DBIterator it = values.iterator()) {
+			it.seekToFirst();
+			while (it.hasNext()) {
+				byte[] key = it.next().getKey();
+				ByteBuffer bb = ByteBuffer.wrap(key);
+				int contextLength = Varint.firstToLength(bb.get(0));
+				long contextId = Varint.readUnsigned(bb);
+				int itemLength = Varint.firstToLength(bb.get(contextLength));
+				long itemId = Varint.readUnsigned(bb);
+				itemIds.putIfAbsent(itemId, Arrays.copyOfRange(key, contextLength, contextLength + itemLength));
+				// the first key after all keys of the item in the context
+				byte[] next = new byte[contextLength + Varint.calcLengthUnsigned(itemId + 1)];
+				ByteBuffer nextBuffer = ByteBuffer.wrap(next);
+				Varint.writeUnsigned(nextBuffer, contextId);
+				Varint.writeUnsigned(nextBuffer, itemId + 1);
+				it.seek(next);
+			}
+		}
+		if (itemIds.isEmpty()) {
+			return;
+		}
+		Map<Long, URI> uris = idStore.getUris(itemIds.keySet(), IdKind.ITEM);
+		uris.forEach((id, uri) -> {
+			indexedItems.add(uri);
+			itemsByUri.put(uri.toString(), itemIds.get(id));
+		});
 	}
 
 	public URI contextOrDefault(URI context) {
 		return context == null ? Kvin.DEFAULT_CONTEXT : context;
 	}
 
-	public byte[] toId(URI item, URI property, URI context, boolean generate, WriteBatch writeBatch) {
+	public byte[] toId(URI item, URI property, URI context, boolean generate) {
 		ScpKey cacheKey = new ScpKey(item.toString(), contextOrDefault(context).toString(), property.toString());
 		byte[] id = scpToIdCache.getIfPresent(cacheKey);
 		if (id != null) {
 			return id;
 		}
-		byte[] itemId = toId(item, EntryType.SubjectToId, generate, writeBatch);
+		byte[] itemId = toId(item, EntryType.SubjectToId, generate);
 		if (itemId == null) {
 			return null;
 		}
-		byte[] contextId = toId(contextOrDefault(context), EntryType.ContextToId, generate, writeBatch);
+		byte[] contextId = toId(contextOrDefault(context), EntryType.ContextToId, generate);
 		if (contextId == null) {
 			return null;
 		}
-		byte[] propertyId = toId(property, EntryType.PropertyToId, generate, writeBatch);
+		byte[] propertyId = toId(property, EntryType.PropertyToId, generate);
 		if (propertyId != null) {
 			id = new byte[contextId.length + itemId.length + propertyId.length];
 
@@ -344,14 +539,22 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 	 * @return the URI or <code>null</code> if the ID is unknown
 	 */
 	public URI toUri(byte[] id, EntryType entryType) {
-		byte[] uriBytes = ids.get(idKey((byte) entryType.reverse(), id));
-		return uriBytes == null ? null : URIs.createURI(new String(uriBytes, StandardCharsets.UTF_8));
+		long value = Varint.readUnsigned(ByteBuffer.wrap(id));
+		if (ownIds != null) {
+			return ownIds.getUri(value, entryType);
+		}
+		try {
+			return idStore.getUri(value, kind(entryType));
+		} catch (IllegalStateException e) {
+			// the ID is unknown
+			return null;
+		}
 	}
 
 	@Override
 	public boolean delete(URI item, URI context) {
-		byte[] contextId = toId(contextOrDefault(context), EntryType.ContextToId, false, null);
-		byte[] itemId = toId(item, EntryType.SubjectToId, false, null);
+		byte[] contextId = toId(contextOrDefault(context), EntryType.ContextToId, false);
+		byte[] itemId = toId(item, EntryType.SubjectToId, false);
 		if (itemId == null || contextId == null) {
 			return false;
 		}
@@ -366,7 +569,7 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 	 */
 	@Override
 	public long delete(URI context) {
-		byte[] contextId = toId(contextOrDefault(context), EntryType.ContextToId, false, null);
+		byte[] contextId = toId(contextOrDefault(context), EntryType.ContextToId, false);
 		return contextId == null ? 0L : deleteByPrefix(contextId);
 	}
 
@@ -412,7 +615,7 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 		ReentrantReadWriteLock lock = lockFor(item);
 		lock.readLock().lock();
 		try {
-			byte[] id = toId(item, property, context, false, null);
+			byte[] id = toId(item, property, context, false);
 			if (id == null) {
 				return 0L;
 			}
@@ -470,10 +673,20 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 		return entries(EntryType.SubjectToId, uri, context, limit);
 	}
 
+	/**
+	 * Returns the URIs of the given type that start with the given prefix and have values in
+	 * the context, ordered by URI. With an external ID store, only items are found.
+	 */
 	public IExtendedIterator<URI> entries(EntryType entryType, URI uriPrefix, URI context, long limit) {
-		byte[] contextId = toId(contextOrDefault(context), EntryType.ContextToId, false, null);
+		byte[] contextId = toId(contextOrDefault(context), EntryType.ContextToId, false);
 		if (contextId == null) {
 			return NiceIterator.emptyIterator();
+		}
+		if (ownIds == null) {
+			if (entryType != EntryType.SubjectToId) {
+				throw new UnsupportedOperationException("Only items are listed with an external ID store");
+			}
+			return indexedEntries(uriPrefix, contextId, limit);
 		}
 		byte[] uriBytes = uriPrefix.toString().getBytes(StandardCharsets.UTF_8);
 		byte[] prefix = new byte[uriBytes.length + 1];
@@ -482,7 +695,7 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 
 		byte[] valuesPrefix = new byte[(LONG_BYTES + 1) * 2];
 
-		DBIterator it = ids.iterator();
+		DBIterator it = ownIds.db().iterator();
 		it.seek(prefix);
 
 		DBIterator valuesIt = values.iterator();
@@ -534,6 +747,39 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 		};
 	}
 
+	/**
+	 * Returns the indexed items whose URI starts with the given prefix and that have values in
+	 * the context.
+	 */
+	private IExtendedIterator<URI> indexedEntries(URI uriPrefix, byte[] contextId, long limit) {
+		String prefix = uriPrefix.toString();
+		Iterator<Map.Entry<String, byte[]>> items = itemsByUri.tailMap(prefix, true).entrySet().iterator();
+		DBIterator valuesIt = values.iterator();
+		return new StoreIterator<URI>(valuesIt) {
+			long count = 0L;
+
+			@Override
+			protected URI computeNext() {
+				while (count < limit && items.hasNext()) {
+					Map.Entry<String, byte[]> entry = items.next();
+					if (!entry.getKey().startsWith(prefix)) {
+						break;
+					}
+					byte[] contextAndItem = new byte[contextId.length + entry.getValue().length];
+					System.arraycopy(contextId, 0, contextAndItem, 0, contextId.length);
+					System.arraycopy(entry.getValue(), 0, contextAndItem, contextId.length, entry.getValue().length);
+					// test if there is an entry with the given context in the values table
+					valuesIt.seek(contextAndItem);
+					if (valuesIt.hasNext() && startsWith(valuesIt.next().getKey(), contextAndItem)) {
+						count += 1;
+						return URIs.createURI(entry.getKey());
+					}
+				}
+				return null;
+			}
+		};
+	}
+
 	private static int indexOf(byte[] bytes, byte value) {
 		for (int i = 0; i < bytes.length; i++) {
 			if (bytes[i] == value) {
@@ -545,8 +791,8 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 
 	@Override
 	public IExtendedIterator<URI> properties(URI item, URI context) {
-		byte[] contextId = toId(contextOrDefault(context), EntryType.ContextToId, false, null);
-		byte[] itemId = toId(item, EntryType.SubjectToId, false, null);
+		byte[] contextId = toId(contextOrDefault(context), EntryType.ContextToId, false);
+		byte[] itemId = toId(item, EntryType.SubjectToId, false);
 		if (contextId == null || itemId == null) {
 			return NiceIterator.emptyIterator();
 		}
@@ -695,7 +941,10 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 			ReentrantReadWriteLock lock = lockFor(entry.item);
 			lock.readLock().lock();
 			try {
-				byte[] prefix = toId(entry.item, entry.property, entry.context, true, null);
+				byte[] prefix = toId(entry.item, entry.property, entry.context, true);
+				indexItem(entry.item);
+				// the IDs are written before the values that use them
+				flushIds();
 				values.put(valueKey(prefix, entry), encodedValue);
 
 				// remove timed-out entries
@@ -715,91 +964,86 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 			notifyTuples = new ArrayList<>();
 		}
 
-		WriteBatch idsBatch = ids.createWriteBatch();
 		WriteBatch batch = values.createWriteBatch();
 		URI lastItem = null;
 		URI lastProperty = null;
 		URI lastContext = null;
 		byte[] lastPrefix = null;
 		ReentrantReadWriteLock lastLock = null;
-		activeWrites.incrementAndGet();
 		try {
-			for (KvinTuple entry : entries) {
-				// encode value first to circumvent problems with locks
-				byte[] encodedValue = encode(entry.value);
-				boolean samePrefix = lastPrefix != null && Objects.equals(entry.item, lastItem) &&
-						Objects.equals(entry.property, lastProperty) && Objects.equals(entry.context, lastContext);
-				ReentrantReadWriteLock lock = samePrefix ? lastLock : lockFor(entry.item);
-				lock.readLock().lock();
-				try {
-					byte[] prefix;
-					if (samePrefix) {
-						prefix = lastPrefix;
-					} else {
-						prefix = toId(entry.item, entry.property, entry.context, true, idsBatch);
-						lastItem = entry.item;
-						lastProperty = entry.property;
-						lastContext = entry.context;
-						lastPrefix = prefix;
-						lastLock = lock;
-					}
-
-					batch.put(valueKey(prefix, entry), encodedValue);
-					if (notifyTuples != null) {
-						notifyTuples.add(entry);
-					}
-
-					boolean flush = batch.size() > MAX_VALUES_BATCH_SIZE;
-					if (flush) {
-						Future<?> writeIds = writeIdsAsync(idsBatch);
-
-						values.write(batch);
-						closeUnchecked(batch);
-						batch = values.createWriteBatch();
-
-						if (writeIds != null) {
-							await(writeIds);
+			Iterator<KvinTuple> it = entries.iterator();
+			List<KvinTuple> chunk = new ArrayList<>();
+			while (it.hasNext()) {
+				chunk.clear();
+				while (chunk.size() < ID_BATCH_SIZE && it.hasNext()) {
+					chunk.add(it.next());
+				}
+				resolveIds(chunk);
+				for (KvinTuple entry : chunk) {
+					// encode value first to circumvent problems with locks
+					byte[] encodedValue = encode(entry.value);
+					boolean samePrefix = lastPrefix != null && Objects.equals(entry.item, lastItem) &&
+							Objects.equals(entry.property, lastProperty) && Objects.equals(entry.context, lastContext);
+					ReentrantReadWriteLock lock = samePrefix ? lastLock : lockFor(entry.item);
+					lock.readLock().lock();
+					try {
+						byte[] prefix;
+						if (samePrefix) {
+							prefix = lastPrefix;
+						} else {
+							prefix = toId(entry.item, entry.property, entry.context, true);
+							indexItem(entry.item);
+							lastItem = entry.item;
+							lastProperty = entry.property;
+							lastContext = entry.context;
+							lastPrefix = prefix;
+							lastLock = lock;
 						}
 
-						// send notifications
+						batch.put(valueKey(prefix, entry), encodedValue);
 						if (notifyTuples != null) {
-							notifyValueAdded(notifyTuples);
-							notifyTuples.clear();
+							notifyTuples.add(entry);
 						}
+
+						boolean flush = batch.size() > MAX_VALUES_BATCH_SIZE;
+						if (flush) {
+							writeValues(batch);
+							closeUnchecked(batch);
+							batch = values.createWriteBatch();
+
+							// send notifications
+							if (notifyTuples != null) {
+								notifyValueAdded(notifyTuples);
+								notifyTuples.clear();
+							}
+						}
+
+						// remove timed-out entries
+						ttl(entry.item).ifPresent(ttl -> asyncRemoveByTtl(values, prefix, ttl));
+					} finally {
+						lock.readLock().unlock();
 					}
-
-					// remove timed-out entries
-					ttl(entry.item).ifPresent(ttl -> asyncRemoveByTtl(values, prefix, ttl));
-				} finally {
-					lock.readLock().unlock();
 				}
 			}
-
-			Future<?> writeIds = writeIdsAsync(idsBatch);
-			if (batch.size() > 0) {
-				values.write(batch);
-			}
-			if (writeIds != null) {
-				await(writeIds);
-			}
+			writeValues(batch);
 		} finally {
-			try {
-				closeUnchecked(idsBatch);
-				closeUnchecked(batch);
-			} finally {
-				if (activeWrites.decrementAndGet() == 0) {
-					uriToIdCacheWrite.invalidateAll();
-				}
-			}
+			closeUnchecked(batch);
 		}
 		notifyValueAdded(notifyTuples != null ? notifyTuples : entries);
 	}
 
-	private Future<?> writeIdsAsync(WriteBatch idsBatch) {
-		if (idsBatch.size() > 0) {
-			return executor.submit(() -> ids.write(idsBatch, new WriteOptions().sync(true)));
+	/**
+	 * Writes the new IDs, in parallel, and the values of the batch.
+	 */
+	private void writeValues(WriteBatch batch) {
+		Future<?> writeIds = executor.submit(this::flushIds);
+		try {
+			if (batch.size() > 0) {
+				values.write(batch);
+			}
+		} finally {
+			await(writeIds);
 		}
-		return null;
 	}
 
 	static void await(Future<?> future) {
@@ -852,7 +1096,7 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 			for (Data<?> element : d) {
 				// write the property
 				URI p = element.getProperty();
-				byte[] pId = toId(p, EntryType.PropertyToId, true, null);
+				byte[] pId = toId(p, EntryType.PropertyToId, true);
 				baos.writeBytes(pId);
 
 				// write the value
@@ -872,7 +1116,7 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 			}
 			return baos.toByteArray();
 		} else if (value instanceof URI ref) {
-			byte[] refId = toId(ref, EntryType.ResourceToId, true, null);
+			byte[] refId = toId(ref, EntryType.ResourceToId, true);
 			byte[] refData = new byte[1 + refId.length];
 			refData[0] = 'R';
 			System.arraycopy(refId, 0, refData, 1, refId.length);
@@ -966,7 +1210,7 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 				boolean validProperty = false;
 				while (!validProperty && propertiesIt.hasNext()) {
 					currentProperty = propertiesIt.next();
-					id = toId(item, currentProperty, context, false, null);
+					id = toId(item, currentProperty, context, false);
 					if (id != null) {
 						validProperty = true;
 						Arrays.fill(idTimePrefix, (byte) 0);
@@ -1023,25 +1267,31 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 		};
 	}
 
+	/**
+	 * Closes the store, and its own URI-ID mappings. An external ID store stays open.
+	 */
 	@Override
 	public void close() {
-		IOException error = null;
-		try {
-			ids.close();
-		} catch (IOException e) {
-			error = e;
+		RuntimeException error = null;
+		if (ownIds != null) {
+			try {
+				ownIds.close();
+			} catch (RuntimeException e) {
+				error = e;
+			}
 		}
 		try {
 			values.close();
 		} catch (IOException e) {
+			KvinException failure = new KvinException(e);
 			if (error != null) {
-				e.addSuppressed(error);
+				failure.addSuppressed(error);
 			}
-			error = e;
+			error = failure;
 		}
 		executor.shutdown();
 		if (error != null) {
-			throw new KvinException(error);
+			throw error;
 		}
 	}
 }

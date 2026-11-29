@@ -73,7 +73,7 @@ public class KvinPartitionedHotStoreSwapTest {
 		CountDownLatch opening = new CountDownLatch(1);
 		CountDownLatch proceed = new CountDownLatch(1);
 		AtomicInteger opens = new AtomicInteger();
-		store = open(directory -> {
+		store = open((directory, ids) -> {
 			if (opens.incrementAndGet() == 2) {
 				opening.countDown();
 				try {
@@ -82,7 +82,7 @@ public class KvinPartitionedHotStoreSwapTest {
 					Thread.currentThread().interrupt();
 				}
 			}
-			return HotStore.MEMTABLE.open(directory);
+			return HotStore.MEMTABLE.open(directory, ids);
 		});
 		HotStore previous = store.hotStore;
 		store.put(value(1));
@@ -124,11 +124,11 @@ public class KvinPartitionedHotStoreSwapTest {
 	@Test
 	public void keepsWritingToTheHotStoreIfANewOneCannotBeOpened() throws Exception {
 		AtomicInteger opens = new AtomicInteger();
-		store = open(directory -> {
+		store = open((directory, ids) -> {
 			if (opens.incrementAndGet() == 2) {
 				throw new IOException("Cannot open " + directory);
 			}
-			return HotStore.MEMTABLE.open(directory);
+			return HotStore.MEMTABLE.open(directory, ids);
 		});
 		HotStore hotStore = store.hotStore;
 		store.put(value(1));
@@ -148,10 +148,10 @@ public class KvinPartitionedHotStoreSwapTest {
 
 	@Test
 	public void archivesTheHotStoresOfEarlierVersions() throws IOException {
-		HotStore archive = HotStore.MEMTABLE.open(new File(tempDir, "current-archive"));
+		HotStore archive = HotStore.MEMTABLE.open(new File(tempDir, "current-archive"), null);
 		archive.put(value(1));
 		archive.close();
-		HotStore current = HotStore.MEMTABLE.open(new File(tempDir, "current"));
+		HotStore current = HotStore.MEMTABLE.open(new File(tempDir, "current"), null);
 		current.put(value(2));
 		current.close();
 

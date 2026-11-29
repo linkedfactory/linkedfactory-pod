@@ -178,7 +178,7 @@ A partitioned store writes new values to a hot store and moves them to an Iceber
 |Time between two archival runs. The first run starts when Pod starts. Without this setting, values stay in the hot store until it reaches `maxHotStoreSize`.
 
 |`hotStore`
-|Optional. Type of the hot store: `leveldb` (default), or `memtable`, which appends values to files and keeps their index in memory. Pod reads only the hot store of the configured type.
+|Optional. Type of the hot store: `leveldb` (default), or `memtable`, which appends values to files and keeps their index in memory. Pod reads only the hot store of the configured type. The hot store uses the URI-ID tables of the archive: a write with new items, properties, or contexts also writes these tables, and fails while the archive cannot be written.
 
 |`maxHotStoreSize`
 |Optional, only with `hotStore` `memtable`. Size in bytes at which the hot store is archived, such as `268435456` for 256 MB. New values then go to an empty hot store; if it is full as well before the archival ends, writes wait for the archival. Default: no limit.
@@ -287,6 +287,12 @@ Location-based constructors take the archive root and preserve the existing dire
 `KvinPartitioned` takes such an object for its archive; its location is the archive location, and its cleanup interval is ignored.
 It also takes a `HotStore.Factory` for the stores of new values in the `hot-<n>/` directories: `HotStore.LEVELDB`, the default, or `HotStore.MEMTABLE`.
 Open a store always with the same factory; a store of the other type does not read the values in these directories.
+The factory receives the `IdStore` of the archive, or `null` if the archive is not a `KvinIceberg` store.
+A new hot store of either type uses it for its URI-IDs, so that its values have the same IDs as in the archive.
+A fetch of several items then returns the values of each series in one sequence, also if they are split between the hot stores and the archive, and the limit applies to the whole series.
+Hot stores of earlier versions, which have their own URI-ID mappings in `ids/` (LevelDB) or `ids.dat/` (memtable), keep them until they are archived.
+While a hot store has its own mappings, a fetch of several items may return the values of a series that is split between the stores in several parts.
+Of values with the same time and sequence number in several stores, a fetch returns the one of the newest store.
 Both types leave persisting new values to the operating system: the values survive a crash of Pod, but not necessarily a crash of the operating system or a power loss.
 `HotStore.memTable(true)` persists the values of each write before the write returns; each write then waits for the disk, so write values in batches.
 After a crash of the operating system, a memtable hot store keeps the writes up to the first incompletely written one; it keeps a write either completely or not at all.
@@ -417,6 +423,11 @@ A flush failure retains the allocation lock and pending mappings for retry, prev
 `IdStore.getIds(uris, kind, createIfNotExists)` and `getUris(ids, kind)` return maps keyed by distinct inputs, without a result-order guarantee.
 Unknown URIs are omitted when creation is disabled; unknown reverse IDs raise an error.
 Default implementations support single-lookup stores, while `IcebergIdStore` resolves cache misses with one filtered scan per batch.
+`KvinLevelDb` and `KvinMemTable` also take an `IdStore` for their URI-ID mappings; they create the IDs of new URIs there and flush the store before a put returns, but do not close it.
+Without an `IdStore`, they keep their own mappings in their directory, `ids/` for `KvinLevelDb` and `ids.dat/` for `KvinMemTable`; `LevelDbIdStore` implements these mappings.
+A directory opens only in the way it was written: with its own mappings, or with an `IdStore`.
+With an `IdStore`, `KvinLevelDb` keeps its format version in the file `format-external-ids`, and URIs that values refer to get the IDs of items.
+A fetch of all properties of an item from a `KvinMemTable` returns them in the order of their IDs.
 Fetches without explicit properties buffer up to 1024 records (or the requested per-series limit, if smaller) to batch reverse property lookups, preserving record order and reusing mappings throughout the query.
 Explicit-property fetches do not read ahead.
 

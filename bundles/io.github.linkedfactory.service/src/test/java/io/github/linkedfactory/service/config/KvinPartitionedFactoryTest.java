@@ -223,7 +223,7 @@ public class KvinPartitionedFactoryTest {
 
 	private boolean openedHotStoreSyncsWrites() throws Exception {
 		File directory = temporary.newFolder();
-		try (var hotStore = factory(null, null, null).hotStoreFactory().open(directory)) {
+		try (var hotStore = factory(null, null, null).hotStoreFactory().open(directory, null)) {
 			return ((io.github.linkedfactory.core.kvin.memtable.KvinMemTable) hotStore).isSyncWrites();
 		}
 	}

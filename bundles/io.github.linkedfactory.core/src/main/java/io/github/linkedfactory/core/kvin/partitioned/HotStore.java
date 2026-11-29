@@ -2,6 +2,7 @@ package io.github.linkedfactory.core.kvin.partitioned;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
+import io.github.linkedfactory.core.kvin.ids.IdStore;
 import io.github.linkedfactory.core.kvin.memtable.KvinMemTable;
 import net.enilink.commons.iterator.IExtendedIterator;
 import net.enilink.commons.iterator.NiceIterator;
@@ -16,23 +17,38 @@ import java.util.NoSuchElementException;
  */
 public interface HotStore extends Kvin {
 	/**
-	 * Hot stores in LevelDB databases, the default.
+	 * Hot stores in LevelDB databases, the default, see
+	 * {@link io.github.linkedfactory.core.kvin.leveldb.KvinLevelDb#KvinLevelDb(File, IdStore)}.
+	 * A new hot store uses the given ID store of the archive for its IDs; a hot store that was
+	 * written with its own URI-ID mappings keeps them.
 	 */
-	Factory LEVELDB = LevelDbHotStore::new;
+	Factory LEVELDB = (directory, ids) -> new LevelDbHotStore(directory, ids);
 
 	/**
 	 * Hot stores in {@link KvinMemTable}s whose writes are persisted by the operating system,
-	 * see {@link KvinMemTable#KvinMemTable(java.nio.file.Path)}.
+	 * see {@link #memTable(boolean)}.
 	 */
 	Factory MEMTABLE = memTable(false);
 
 	/**
-	 * Hot stores in {@link KvinMemTable}s, see {@link KvinMemTable#KvinMemTable(java.nio.file.Path, boolean)}.
+	 * Hot stores in {@link KvinMemTable}s, see
+	 * {@link KvinMemTable#KvinMemTable(java.nio.file.Path, boolean, IdStore)}. A new hot store
+	 * uses the given ID store of the archive for its IDs; a hot store that was written with
+	 * its own URI-ID mappings keeps them.
 	 *
 	 * @param syncWrites whether each write persists its values before it returns
 	 */
 	static Factory memTable(boolean syncWrites) {
-		return directory -> new MemTableHotStore(directory, syncWrites);
+		return (directory, ids) -> new MemTableHotStore(directory, syncWrites, ids);
+	}
+
+	/**
+	 * Returns the ID store of the archive if this store uses it for its IDs, or null if the
+	 * store has its own URI-ID mappings. The values of a store that uses the ID store of the
+	 * archive are ordered like the values of the archive.
+	 */
+	default IdStore sharedIdStore() {
+		return null;
 	}
 
 	/**
@@ -97,7 +113,10 @@ public interface HotStore extends Kvin {
 		/**
 		 * Opens the hot store in the given directory, creating it if required. The directory
 		 * contains only the files of this store.
+		 *
+		 * @param ids the ID store of the archive, which the store may use for its IDs, or null
+		 *            if the archive has none; the store does not close it
 		 */
-		HotStore open(File directory) throws IOException;
+		HotStore open(File directory, IdStore ids) throws IOException;
 	}
 }
