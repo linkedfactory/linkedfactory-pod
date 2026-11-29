@@ -15,9 +15,7 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
-import org.apache.iceberg.ExpireSnapshots;
 import org.apache.iceberg.FileScanTask;
-import org.apache.iceberg.HistoryEntry;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
@@ -1278,58 +1276,23 @@ public class IcebergRecordStore implements KvinRecordStore {
 	 */
 	public synchronized int expireSnapshots() {
 		table.refresh();
-		long maxAge = PropertyUtil.propertyAsLong(table.properties(), TableProperties.MAX_SNAPSHOT_AGE_MS,
-				TableProperties.MAX_SNAPSHOT_AGE_MS_DEFAULT);
-		return expireSnapshotsReplacedBefore(System.currentTimeMillis() - maxAge);
+		return expireSnapshotsReplacedBefore(SnapshotExpiry.replacedBefore(table));
 	}
 
 	/**
-	 * Expires the snapshots that stopped being current before {@code time}. Fetches read the
-	 * files of the snapshot that was current when they started, so a snapshot is not expired
-	 * just because it was created long ago.
+	 * Expires the snapshots that stopped being current before {@code time}, see
+	 * {@link SnapshotExpiry#expireReplacedBefore(Table, long, java.util.function.Consumer)}.
 	 *
 	 * @return the number of expired snapshots
 	 */
 	synchronized int expireSnapshotsReplacedBefore(long time) {
 		synchronized (commitLock) {
-			return expireSnapshotsReplacedBeforeLocked(time);
-		}
-	}
-
-	private int expireSnapshotsReplacedBeforeLocked(long time) {
-		table.refresh();
-		// the snapshot that was current at the given time; all older snapshots were replaced before
-		Snapshot currentAtTime = null;
-		for (HistoryEntry entry : table.history()) {
-			if (entry.timestampMillis() > time) {
-				break;
+			List<Snapshot> expired = SnapshotExpiry.expireReplacedBefore(table, time, this::deleteExpiredFile);
+			if (!expired.isEmpty()) {
+				log.info("Expired {} Iceberg snapshots replaced before {}", expired.size(), Instant.ofEpochMilli(time));
 			}
-			Snapshot snapshot = table.snapshot(entry.snapshotId());
-			if (snapshot != null) {
-				currentAtTime = snapshot;
-			}
+			return expired.size();
 		}
-		if (currentAtTime == null) {
-			return 0;
-		}
-		long olderThan = currentAtTime.timestampMillis();
-		// Iceberg decides which snapshots expire, for example it keeps snapshots of branches
-		List<Snapshot> expired = table.expireSnapshots().expireOlderThan(olderThan).apply();
-		if (expired.isEmpty()) {
-			return 0;
-		}
-		/*
-		 * Naming the snapshots selects the cleanup that deletes every file the remaining
-		 * snapshots do not reach. The default incremental cleanup deletes a data file only
-		 * when the snapshot that removed it expires, so files dropped by the latest rewrite
-		 * would stay until a later expiry.
-		 */
-		ExpireSnapshots expire = table.expireSnapshots().expireOlderThan(olderThan)
-				.deleteWith(this::deleteExpiredFile);
-		expired.forEach(snapshot -> expire.expireSnapshotId(snapshot.snapshotId()));
-		expire.commit();
-		log.info("Expired {} Iceberg snapshots replaced before {}", expired.size(), Instant.ofEpochMilli(time));
-		return expired.size();
 	}
 
 	private void deleteExpiredFile(String location) {

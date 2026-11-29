@@ -362,7 +362,8 @@ A snapshot expires once a newer snapshot has replaced it for longer than the tab
 Data files that no remaining snapshot references are then deleted from disk.
 Snapshots of branches, and as many snapshots as the table property `history.expire.min-snapshots-to-keep` requires, are kept.
 `expireSnapshots()` of `IcebergRecordStore` expires snapshots without removing values.
-The URI-ID tables keep all their snapshots.
+`cleanUp()` of `KvinIceberg` also expires the snapshots of the URI-ID tables in the same way, with the properties of these tables; `expireSnapshots()` of `IcebergIdStore` does this alone.
+The current snapshot of a URI-ID table always has all mappings, so the expiry only deletes files that compactions replaced.
 
 `delete(context)` removes all values of a context in one commit.
 Data files that contain only this context are dropped without being rewritten; other files that contain it are rewritten without its rows.
@@ -419,6 +420,11 @@ A remote archive has no lock file, so only one process may write to it.
 Instances within the same JVM coordinate automatically, flushing the previous writer when another instance allocates.
 The facade resolves IDs in batches and flushes mappings before passing records to the record store, keeping pending mappings and record buffers bounded.
 A flush failure retains the allocation lock and pending mappings for retry, preventing reassignment of IDs already handed to callers.
+Each flush adds one data file to each URI-ID table with new mappings.
+After a flush, the URI-ID tables are compacted in a background thread, like the value table: when a table has as many files of one tier as its property `kvin.compaction.min-files` (default 8), they are merged into one file, so the number of files grows only logarithmically with the number of mappings.
+`compact()` of `IcebergIdStore` runs the compaction and throws its failures; failures of the background compaction are logged, and the mappings stay unchanged.
+The files of the URI-ID tables are sorted by ID and have row groups of 1 MB with a Bloom filter for the URIs.
+Files of earlier versions are sorted when they are merged.
 
 `IdStore.getIds(uris, kind, createIfNotExists)` and `getUris(ids, kind)` return maps keyed by distinct inputs, without a result-order guarantee.
 Unknown URIs are omitted when creation is disabled; unknown reverse IDs raise an error.

@@ -153,4 +153,134 @@ public class IcebergIdStoreTest {
 			assertEquals(2, java.util.stream.StreamSupport.stream(files.spliterator(), false).count());
 		}
 	}
+
+	private org.apache.iceberg.Table table(String name) {
+		return new HadoopTables(new Configuration()).load(directory.resolve("iceberg-ids").resolve(name).toString());
+	}
+
+	private static List<org.apache.iceberg.DataFile> dataFiles(org.apache.iceberg.Table table) throws Exception {
+		table.refresh();
+		List<org.apache.iceberg.DataFile> files = new ArrayList<>();
+		try (var tasks = table.newScan().planFiles()) {
+			tasks.forEach(task -> files.add(task.file().copy()));
+		}
+		return files;
+	}
+
+	private static List<Long> ids(org.apache.iceberg.Table table, org.apache.iceberg.DataFile file) throws Exception {
+		List<Long> ids = new ArrayList<>();
+		try (var rows = org.apache.iceberg.parquet.Parquet.read(table.io().newInputFile(file.location()))
+				.project(table.schema())
+				.createReaderFunc(schema -> org.apache.iceberg.data.parquet.GenericParquetReaders.buildReader(table.schema(), schema))
+				.build()) {
+			for (Object row : rows) {
+				ids.add((Long) ((org.apache.iceberg.data.Record) row).get(0));
+			}
+		}
+		return ids;
+	}
+
+	private List<URI> flushOneItemEach(String prefix, int count) {
+		List<URI> uris = new ArrayList<>();
+		for (int i = 0; i < count; i++) {
+			URI uri = URIs.createURI("urn:ids:" + prefix + ":" + i);
+			uris.add(uri);
+			store.getId(uri, IdKind.ITEM, true);
+			store.flush();
+		}
+		return uris;
+	}
+
+	private void assertResolves(List<URI> uris) {
+		try (var reader = new IcebergIdStore(directory.toString())) {
+			Map<URI, Long> ids = reader.getIds(uris, IdKind.ITEM, false);
+			assertEquals(uris.size(), ids.size());
+			for (URI uri : uris) {
+				assertEquals(uri, reader.getUri(ids.get(uri), IdKind.ITEM));
+			}
+		}
+	}
+
+	@Test
+	public void compactsTheFilesOfManyFlushesInTheBackground() throws Exception {
+		List<URI> uris = flushOneItemEach("many", 40);
+		store.awaitCompaction();
+
+		List<org.apache.iceberg.DataFile> files = dataFiles(table("items"));
+		// each tier keeps fewer files than kvin.compaction.min-files
+		assertTrue("Files: " + files.size(), files.size() < 2 * IcebergIdStore.DEFAULT_COMPACTION_MIN_FILES);
+		assertEquals(40, files.stream().mapToLong(org.apache.iceberg.DataFile::recordCount).sum());
+		assertResolves(uris);
+		// new IDs continue after the merged ones
+		assertEquals(41, store.getId(URIs.createURI("urn:ids:next"), IdKind.ITEM, true));
+	}
+
+	@Test
+	public void mergesTheFilesOfATierIntoOneSortedFile() throws Exception {
+		table("items").updateProperties().set(IcebergIdStore.COMPACTION_MIN_FILES, "2").commit();
+		store.close();
+		store = new IcebergIdStore(directory.toString());
+		List<URI> uris = flushOneItemEach("tier", 4);
+		store.compact();
+
+		var table = table("items");
+		List<org.apache.iceberg.DataFile> files = dataFiles(table);
+		assertEquals(1, files.size());
+		assertEquals(List.of(1L, 2L, 3L, 4L), ids(table, files.get(0)));
+		assertEquals(table.sortOrder().orderId(), (int) files.get(0).sortOrderId());
+		assertResolves(uris);
+	}
+
+	@Test
+	public void sortsFilesOfEarlierVersionsWhenMergingThem() throws Exception {
+		var table = table("items");
+		table.updateProperties().set(IcebergIdStore.COMPACTION_MIN_FILES, "2").commit();
+		// two unsorted files without sort order, as written by earlier versions
+		for (long[] ids : new long[][]{{3, 1}, {4, 2}}) {
+			String path = directory.resolve("iceberg-ids/data/" + UUID.randomUUID() + ".parquet").toString();
+			var appender = org.apache.iceberg.parquet.Parquet.write(table.io().newOutputFile(path)).forTable(table)
+					.createWriterFunc(message -> org.apache.iceberg.data.parquet.GenericParquetWriter.create(table.schema(), message))
+					.<org.apache.iceberg.data.Record>build();
+			var writer = new org.apache.iceberg.io.DataWriter<>(appender, org.apache.iceberg.FileFormat.PARQUET, path,
+					table.spec(), null, null);
+			try (writer) {
+				for (long id : ids) {
+					var row = org.apache.iceberg.data.GenericRecord.create(table.schema());
+					row.set(0, id);
+					row.set(1, "urn:ids:earlier:" + id);
+					writer.write(row);
+				}
+			}
+			table.newAppend().appendFile(writer.toDataFile()).commit();
+		}
+		store.compact();
+
+		List<org.apache.iceberg.DataFile> files = dataFiles(table);
+		assertEquals(1, files.size());
+		assertEquals(List.of(1L, 2L, 3L, 4L), ids(table, files.get(0)));
+		assertResolves(List.of(URIs.createURI("urn:ids:earlier:1"), URIs.createURI("urn:ids:earlier:4")));
+	}
+
+	@Test
+	public void expiringSnapshotsDeletesTheMergedFiles() throws Exception {
+		var table = table("items");
+		table.updateProperties().set(IcebergIdStore.COMPACTION_MIN_FILES, "2")
+				.set(org.apache.iceberg.TableProperties.MAX_SNAPSHOT_AGE_MS, "1").commit();
+		store.close();
+		store = new IcebergIdStore(directory.toString());
+		List<URI> uris = flushOneItemEach("expired", 2);
+		store.compact();
+		// the snapshots of the appends were replaced longer ago than the maximum age
+		Thread.sleep(10);
+		assertTrue(store.expireSnapshots() > 0);
+
+		List<String> files;
+		try (var paths = Files.list(directory.resolve("iceberg-ids/data"))) {
+			files = paths.map(path -> path.getFileName().toString()).filter(name -> name.endsWith(".parquet")).toList();
+		}
+		// only the merged file remains
+		assertEquals(1, files.size());
+		assertTrue(dataFiles(table).get(0).location().endsWith(files.get(0)));
+		assertResolves(uris);
+	}
 }

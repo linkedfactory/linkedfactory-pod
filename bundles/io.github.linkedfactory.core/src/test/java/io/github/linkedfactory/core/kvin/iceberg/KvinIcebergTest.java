@@ -471,10 +471,12 @@ public class KvinIcebergTest {
 		}
 		for (String name : List.of("items", "contexts", "properties")) {
 			Table ids = new HadoopTables(new Configuration()).load(directory.toPath().resolve("iceberg-ids").resolve(name).toString());
-			assertTrue(ids.sortOrder().isUnsorted());
+			// the URI-ID tables are sorted by ID, so that their files are merged without sorting them
+			assertEquals(1, ids.sortOrder().fields().size());
+			assertEquals("id", ids.schema().findColumnName(ids.sortOrder().fields().get(0).sourceId()));
 			try (var files = ids.newScan().planFiles()) {
 				for (var task : files) {
-					assertEquals(Integer.valueOf(0), task.file().sortOrderId());
+					assertEquals(Integer.valueOf(ids.sortOrder().orderId()), task.file().sortOrderId());
 				}
 			}
 		}

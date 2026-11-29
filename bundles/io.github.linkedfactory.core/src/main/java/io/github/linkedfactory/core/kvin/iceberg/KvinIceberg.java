@@ -404,13 +404,18 @@ public class KvinIceberg implements Kvin {
 	/**
 	 * Removes the values that are older than the retention period of the record store,
 	 * and expires old snapshots of the record store, see {@link IcebergRecordStore#cleanUp()}.
-	 * Does nothing for record stores other than {@link IcebergRecordStore}. URI-ID mappings
-	 * and the snapshots of the URI-ID tables are kept.
+	 * Does nothing for record stores other than {@link IcebergRecordStore}. Then expires old
+	 * snapshots of the URI-ID tables of an {@link IcebergIdStore}, see
+	 * {@link IcebergIdStore#expireSnapshots()}; URI-ID mappings are kept.
 	 *
 	 * @return the number of removed values
 	 */
 	public long cleanUp() {
-		return recordStore instanceof IcebergRecordStore iceberg ? iceberg.cleanUp() : 0;
+		long removed = recordStore instanceof IcebergRecordStore iceberg ? iceberg.cleanUp() : 0;
+		if (idStore instanceof IcebergIdStore ids) {
+			ids.expireSnapshots();
+		}
+		return removed;
 	}
 
 	public void createBranch(String branchName) {
