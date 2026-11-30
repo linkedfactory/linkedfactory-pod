@@ -1,5 +1,13 @@
 package io.github.linkedfactory.core.rdf4j.fts;
 
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.StoredField;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.document.TextField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.NoMergePolicy;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -186,6 +194,41 @@ public class LuceneFtsIndexTest {
 		searchService.commit();
 
 		assertEquals(1, searchBackend.search(new FtsSearchRequest("fox", null, 10, null, false, null)).size());
+	}
+
+	@Test
+	public void unrelatedEntriesSurviveWhenASubjectsLivePostingFollowsADeletedOneInTheSameSegment() throws Exception {
+		// Force a Lucene segment where the subject term's postings have a deleted document
+		// before the live one: readEntriesForSubjects must keep scanning past the deleted
+		// posting instead of treating the first match as "this subject has no current entries".
+		java.lang.reflect.Field writerField = LuceneFtsIndex.class.getDeclaredField("writer");
+		writerField.setAccessible(true);
+		IndexWriter rawWriter = (IndexWriter) writerField.get(index);
+		rawWriter.getConfig().setMergePolicy(NoMergePolicy.INSTANCE);
+
+		rawWriter.addDocument(subjectDocument("urn:item:1", "urn:body", "fox"));
+		rawWriter.addDocument(subjectDocument("urn:item:1", "urn:body", "hound"));
+		rawWriter.commit();
+		try (DirectoryReader nrt = DirectoryReader.open(rawWriter)) {
+			rawWriter.tryDeleteDocument(nrt, 0);
+		}
+		rawWriter.commit();
+
+		IRI s1 = vf.createIRI("urn:item:1");
+		IRI body = vf.createIRI("urn:body");
+
+		searchService.begin();
+		searchService.addRemoveStatements(Set.of(vf.createStatement(s1, body, vf.createLiteral("badger"))), Set.of());
+		searchService.clearContexts(vf.createIRI("urn:ctx:unrelated"));
+		searchService.addRemoveStatements(Set.of(vf.createStatement(s1, body, vf.createLiteral("otter"))), Set.of());
+		searchService.commit();
+
+		assertEquals("the live entry behind the deleted posting must not be silently dropped",
+				1, searchBackend.search(new FtsSearchRequest("hound", null, 10, null, false, null)).size());
+		assertEquals("entries added during the same transaction must be searchable",
+				1, searchBackend.search(new FtsSearchRequest("badger", null, 10, null, false, null)).size());
+		assertEquals("entries added during the same transaction must be searchable",
+				1, searchBackend.search(new FtsSearchRequest("otter", null, 10, null, false, null)).size());
 	}
 
 	@Test
@@ -423,6 +466,21 @@ public class LuceneFtsIndexTest {
 		searchService.begin();
 		searchService.addRemoveStatements(added, removed);
 		searchService.commit();
+	}
+
+	// Mirrors LuceneFtsIndex.encode/buildDocument just enough to seed a raw segment directly.
+	private static final char ENTRY_SEP = '\u0001';
+	private static final String ENTRY_FIELD_NAME = "_entry";
+	private static final String ALL_TEXT_FIELD_NAME = "_all";
+
+	private static Document subjectDocument(String subject, String field, String value) {
+		Document doc = new Document();
+		doc.add(new StringField(LuceneFtsIndex.SUBJECT_FIELD, subject, Field.Store.YES));
+		doc.add(new StoredField(ENTRY_FIELD_NAME,
+				field + ENTRY_SEP + "0" + ENTRY_SEP + "" + ENTRY_SEP + "" + ENTRY_SEP + "" + ENTRY_SEP + value));
+		doc.add(new TextField(field, value, Field.Store.YES));
+		doc.add(new TextField(ALL_TEXT_FIELD_NAME, value, Field.Store.YES));
+		return doc;
 	}
 
 	private static void deleteRecursively(Path dir) throws IOException {
