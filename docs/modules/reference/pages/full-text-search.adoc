@@ -52,7 +52,7 @@ Namespace: `http://linkedfactory.github.io/config/sail/fts#`
 
 |`fts:indexDir`
 |none
-|Directory for the embedded Lucene index. Required when `fts:backend` is `"lucene"`; not used otherwise.
+|Directory for the embedded Lucene index. Required when `fts:backend` is `"lucene"`; not used otherwise. Must be writable; startup fails without it. Each repository needs its own `fts:indexDir`, since the Lucene index does not separate statements by repository.
 
 |`fts:excludedModels`
 |none

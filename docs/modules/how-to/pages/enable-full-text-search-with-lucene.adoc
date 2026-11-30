@@ -55,6 +55,7 @@ Replace the definition of `<urn:enilink:data>` in the platform configuration wit
 ----
 
 `fts:indexDir`, `fts:outboxDir`, and `fts:storeIdentity` are required; Pod fails to start the repository without them.
+There is no default `fts:indexDir`: give each repository its own directory, since the Lucene index does not separate statements by repository and two repositories pointed at the same directory would mix each other's data.
 `fts:storeIdentity` must be unique to this repository and stay the same across restarts.
 `fts:endpoint`, `fts:bulkPath`, and `fts:searchPath` are not used by this backend.
 
