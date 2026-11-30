@@ -146,7 +146,7 @@ public class KvinMemTableTest {
 		return tuples;
 	}
 
-	// more tuples than fit into the queue of the writer, so that a stopped writer would block the put
+	// more batches than fit into the queue of the writer, so that a stopped writer would block the put
 	@Test(timeout = 30_000)
 	public void throwsFailureOfTheWriter() throws IOException {
 		FailingTableFileSet tableFiles = reopenFailing();
@@ -159,6 +159,50 @@ public class KvinMemTableTest {
 		// the records left in the queue by the failed put are not written by the next put
 		assertEquals(0, count(URIs.createURI("http://example.org/item1"), contextA));
 		assertFalse(hasPendingIds());
+	}
+
+	/**
+	 * Records the threads that write records.
+	 */
+	static class ThreadRecordingTableFileSet extends TableFileSet {
+		final java.util.Set<Thread> writers = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+		ThreadRecordingTableFileSet(Path directory) throws IOException {
+			super(directory);
+		}
+
+		@Override
+		synchronized void put(KvinRecord record) throws IOException {
+			writers.add(Thread.currentThread());
+			super.put(record);
+		}
+	}
+
+	@Test
+	public void writesOneBatchInTheThreadOfThePut() throws IOException {
+		store.close();
+		ThreadRecordingTableFileSet[] tableFiles = new ThreadRecordingTableFileSet[1];
+		store = new KvinMemTable(directory, path -> tableFiles[0] = new ThreadRecordingTableFileSet(path));
+
+		store.put(tuples(contextA, KvinMemTable.ID_BATCH_SIZE));
+		assertEquals(java.util.Set.of(Thread.currentThread()), tableFiles[0].writers);
+
+		// several batches are written by the writer thread
+		tableFiles[0].writers.clear();
+		store.put(tuples(contextB, KvinMemTable.ID_BATCH_SIZE + 1));
+		assertEquals(1, tableFiles[0].writers.size());
+		assertFalse(tableFiles[0].writers.contains(Thread.currentThread()));
+		assertEquals(1, count(URIs.createURI("http://example.org/item" + KvinMemTable.ID_BATCH_SIZE), contextB));
+	}
+
+	@Test
+	public void storesAnIterableThatCanBeIteratedOnce() {
+		int count = 2 * KvinMemTable.ID_BATCH_SIZE + 1;
+		Iterable<KvinTuple> tuples = tuples(contextA, count)::iterator;
+		store.put(tuples);
+		for (int i : new int[]{0, KvinMemTable.ID_BATCH_SIZE, count - 1}) {
+			assertEquals(1, count(URIs.createURI("http://example.org/item" + i), contextA));
+		}
 	}
 
 	@Test

@@ -46,10 +46,13 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -84,7 +87,10 @@ public class KvinMemTable implements Kvin {
 	private final ConcurrentSkipListMap<String, Long> itemsByUri = new ConcurrentSkipListMap<>();
 	private final Set<Long> indexedItems = ConcurrentHashMap.newKeySet();
 
-	final KvinRecord END_MARKER = new KvinRecord();
+	// handed to the writer after the last batch of a put
+	private static final List<KvinRecord> END_OF_BATCHES = new ArrayList<>();
+	// batches that a put may hand to the writer before it waits for the writer
+	static final int QUEUED_BATCHES = 2;
 	final Path path;
 	final TableFileSet tableFiles;
 	final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -92,7 +98,6 @@ public class KvinMemTable implements Kvin {
 	// the URI-ID mappings, and the own mappings unless they are external
 	final IdStore idStore;
 	final LevelDbIdStore ownIdStore;
-	final CircularBuffer<KvinRecord> queue = new CircularBuffer<>(10000);
 
 	// whether each put and delete persists its entries before it returns
 	final boolean syncWrites;
@@ -392,8 +397,7 @@ public class KvinMemTable implements Kvin {
 
 	/**
 	 * Stores the tuples. If storing a record fails, the put stops and throws the failure.
-	 * The records stored before the failure are kept. Puts run one after another, as the
-	 * queue of the writer takes records from one put at a time.
+	 * The records stored before the failure are kept. Puts run one after another.
 	 * <p>
 	 * After the tuples are stored, the listeners are notified of the items with new IDs and of
 	 * each added value, outside of the lock of the put. After a failure, the listeners are only
@@ -425,16 +429,20 @@ public class KvinMemTable implements Kvin {
 	/**
 	 * Stores the tuples, adds them to <code>added</code> unless it is null, and adds the items
 	 * whose new IDs were written to <code>newItems</code>.
+	 * <p>
+	 * The IDs are looked up in batches of {@link #ID_BATCH_SIZE} tuples. A put of one batch
+	 * writes its records itself. A put of several batches hands them to the writer thread, so
+	 * that the IDs of the next batch are looked up while the previous batch is written.
 	 */
 	private synchronized void store(Iterable<KvinTuple> tuples, List<KvinTuple> added, List<URI> newItems) {
-		Future<Void> writer = async ? executor.submit(this::writeQueuedRecords) : null;
 		Throwable failure = null;
 		List<URI> createdItems = new ArrayList<>();
+		BlockingQueue<List<KvinRecord>> batches = null;
+		Future<Void> writer = null;
 		try {
 			Iterator<KvinTuple> it = tuples.iterator();
 			List<KvinTuple> batch = new ArrayList<>();
-			boolean writing = true;
-			while (writing && it.hasNext()) {
+			while (it.hasNext()) {
 				batch.clear();
 				while (batch.size() < ID_BATCH_SIZE && it.hasNext()) {
 					KvinTuple tuple = it.next();
@@ -443,27 +451,18 @@ public class KvinMemTable implements Kvin {
 					}
 					batch.add(tuple);
 				}
-				Map<URI, Long> contexts = ids(batch, t -> contextOrDefault(t.context), IdKind.CONTEXT, null);
-				Map<URI, Long> items = ids(batch, t -> t.item, IdKind.ITEM, createdItems);
-				Map<URI, Long> properties = ids(batch, t -> t.property, IdKind.PROPERTY, null);
-				for (KvinTuple tuple : batch) {
-					KvinRecord record = new KvinRecord(
-						contexts.get(contextOrDefault(tuple.context)),
-						items.get(tuple.item),
-						properties.get(tuple.property),
-						tuple.time,
-						tuple.nanos,
-						tuple.seqNr,
-						encodeObject(tuple.value)
-					);
-					if (writer != null) {
-						if (!enqueue(record, writer)) {
-							// the writer failed, its failure is thrown below
-							writing = false;
-							break;
-						}
-					} else {
-						tableFiles.put(record);
+				List<KvinRecord> records = records(batch, createdItems);
+				if (writer == null && (!async || !it.hasNext())) {
+					tableFiles.put(records);
+				} else {
+					if (writer == null) {
+						BlockingQueue<List<KvinRecord>> queue = new ArrayBlockingQueue<>(QUEUED_BATCHES);
+						batches = queue;
+						writer = executor.submit(() -> writeBatches(queue));
+					}
+					if (!handOver(batches, records, writer)) {
+						// the writer failed, its failure is thrown below
+						break;
 					}
 				}
 			}
@@ -478,15 +477,11 @@ public class KvinMemTable implements Kvin {
 			failure = addFailure(failure, e);
 		}
 		if (writer != null) {
-			enqueue(END_MARKER, writer);
+			handOver(batches, END_OF_BATCHES, writer);
 			try {
 				Uninterruptibles.getUninterruptibly(writer);
 			} catch (ExecutionException e) {
 				failure = addFailure(failure, e.getCause());
-				// the next put must not write the records that the failed writer left behind
-				while (queue.remove() != null) {
-					// discard
-				}
 			}
 		}
 		try {
@@ -506,6 +501,28 @@ public class KvinMemTable implements Kvin {
 	}
 
 	/**
+	 * Returns the records of the tuples, creating the missing IDs.
+	 */
+	private List<KvinRecord> records(List<KvinTuple> batch, List<URI> createdItems) throws IOException {
+		Map<URI, Long> contexts = ids(batch, t -> contextOrDefault(t.context), IdKind.CONTEXT, null);
+		Map<URI, Long> items = ids(batch, t -> t.item, IdKind.ITEM, createdItems);
+		Map<URI, Long> properties = ids(batch, t -> t.property, IdKind.PROPERTY, null);
+		List<KvinRecord> records = new ArrayList<>(batch.size());
+		for (KvinTuple tuple : batch) {
+			records.add(new KvinRecord(
+					contexts.get(contextOrDefault(tuple.context)),
+					items.get(tuple.item),
+					properties.get(tuple.property),
+					tuple.time,
+					tuple.nanos,
+					tuple.seqNr,
+					encodeObject(tuple.value)
+			));
+		}
+		return records;
+	}
+
+	/**
 	 * Persists the entries of a delete if writes are synced.
 	 */
 	private <T> T synced(T deleted) {
@@ -520,34 +537,42 @@ public class KvinMemTable implements Kvin {
 	}
 
 	/**
-	 * Writes the queued records to the table files until the end marker.
+	 * Writes the batches of one put to the table files until the end marker.
 	 */
-	private Void writeQueuedRecords() throws IOException {
+	private Void writeBatches(BlockingQueue<List<KvinRecord>> batches) throws InterruptedException {
 		while (true) {
-			KvinRecord record = queue.remove();
-			if (record == null) {
-				Thread.onSpinWait();
-			} else if (record == END_MARKER) {
+			List<KvinRecord> batch = batches.take();
+			if (batch == END_OF_BATCHES) {
 				return null;
-			} else {
-				tableFiles.put(record);
 			}
+			tableFiles.put(batch);
 		}
 	}
 
 	/**
-	 * Adds the record to the queue of the writer, waiting while the queue is full.
+	 * Hands the batch to the writer, waiting while the queue is full.
 	 *
 	 * @return false if the writer has stopped, as only a failure stops it before the end marker
 	 */
-	private boolean enqueue(KvinRecord record, Future<Void> writer) {
-		while (!writer.isDone()) {
-			if (queue.add(record)) {
-				return true;
+	private static boolean handOver(BlockingQueue<List<KvinRecord>> batches, List<KvinRecord> batch,
+	                                Future<Void> writer) {
+		boolean interrupted = false;
+		try {
+			while (!writer.isDone()) {
+				try {
+					if (batches.offer(batch, 10, TimeUnit.MILLISECONDS)) {
+						return true;
+					}
+				} catch (InterruptedException e) {
+					interrupted = true;
+				}
 			}
-			Thread.onSpinWait();
+			return false;
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
 		}
-		return false;
 	}
 
 	private static Throwable addFailure(Throwable failure, Throwable e) {
