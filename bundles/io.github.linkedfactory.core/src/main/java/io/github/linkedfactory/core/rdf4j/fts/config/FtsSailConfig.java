@@ -32,8 +32,6 @@ public class FtsSailConfig extends AbstractDelegatingSailImplConfig {
 	private static final IRI EXCLUDED_MODELS = VF.createIRI(CONFIG_NS, "excludedModels");
 	private static final IRI INDEX_DIR = VF.createIRI(CONFIG_NS, "indexDir");
 	private static final IRI DEFAULT_LIMIT = VF.createIRI(CONFIG_NS, "defaultLimit");
-	private static final String DEFAULT_INDEX_DIR = Path.of(System.getProperty("java.io.tmpdir"),
-			"linkedfactory-fts-lucene-index").toString();
 
 	private String backend = "elastic";
 	private String endpoint;
@@ -43,7 +41,7 @@ public class FtsSailConfig extends AbstractDelegatingSailImplConfig {
 	private boolean failOnError = true;
 	private String outboxDir;
 	private String storeIdentity;
-	private String indexDir = DEFAULT_INDEX_DIR;
+	private String indexDir;
 	private int defaultLimit = 100;
 	private int requestTimeoutMillis = HttpFtsSearchService.DEFAULT_REQUEST_TIMEOUT_MILLIS;
 
@@ -117,7 +115,11 @@ public class FtsSailConfig extends AbstractDelegatingSailImplConfig {
 
 	public void setIndexDir(String indexDir) {
 		if (indexDir != null && !indexDir.isBlank()) {
-			this.indexDir = indexDir.trim();
+			Path path = Path.of(indexDir.trim()).toAbsolutePath();
+			if (!path.isAbsolute()) {
+				throw new IllegalArgumentException("fts:indexDir must be an absolute persistent path: " + path);
+			}
+			this.indexDir = path.normalize().toString();
 		}
 	}
 
@@ -196,7 +198,9 @@ public class FtsSailConfig extends AbstractDelegatingSailImplConfig {
 			model.add(implNode, STORE_IDENTITY, VF.createLiteral(storeIdentity));
 		}
 		model.add(implNode, REQUEST_TIMEOUT, VF.createLiteral(requestTimeoutMillis));
-		model.add(implNode, INDEX_DIR, VF.createLiteral(indexDir));
+		if (indexDir != null) {
+			model.add(implNode, INDEX_DIR, VF.createLiteral(indexDir));
+		}
 		model.add(implNode, DEFAULT_LIMIT, VF.createLiteral(defaultLimit));
 		return implNode;
 	}
