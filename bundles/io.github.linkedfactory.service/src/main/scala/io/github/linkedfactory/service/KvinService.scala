@@ -131,6 +131,10 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
         createJsonResponse(getDescendants(path ++ list.dropRight(1)))
       }
 
+    case list Delete _ if list == "values" :: Nil && isContextOnlyRequest =>
+      withServerErrorResponse("DELETE_CONTEXT_FAILED") {
+        deleteContext()
+      }
     case list Delete _ if list.endsWith("values" :: Nil) =>
       withServerErrorResponse("DELETE_VALUES_FAILED") {
         createJsonResponse(deleteValues(path ++ list.dropRight(1)))
@@ -405,6 +409,24 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
     }
 
     JObject(JField("deleted", deletedRows) :: Nil)
+  }
+
+  /**
+   * Returns <code>true</code> if the request names a context with the <code>model</code> parameter
+   * but selects no items, properties, or time bounds.
+   */
+  protected def isContextOnlyRequest: Boolean = S.param("model").isDefined &&
+    List("item", "items", "property", "properties", "from", "to").forall(S.param(_).isEmpty)
+
+  protected def deleteContext(): LiftResponse = {
+    try {
+      createJsonResponse(JObject(JField("deleted", store.delete(contextModelUri)) :: Nil))
+    } catch {
+      case e: UnsupportedOperationException =>
+        createErrorResponse(501, "DELETE_CONTEXT_NOT_SUPPORTED",
+          "The configured value store does not support deleting a whole context.",
+          Full(Option(e.getMessage).getOrElse("")))
+    }
   }
 
   protected def getDescendants(path: List[String]): JArray = {

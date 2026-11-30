@@ -35,6 +35,11 @@ DELETE removes the selected measurements permanently.
 Always give model, item, property, and time bounds explicitly.
 The route does not check model permissions, see xref:explanation:security-model.adoc[].
 
+A DELETE on `/linkedfactory/values` with only the `model` parameter deletes all measurements of that model.
+It applies when none of `item`, `items`, `property`, `properties`, `from`, and `to` is given.
+The response is `{"deleted": <count>}` with the number of deleted values.
+The identifiers of the model, its items, and their properties are kept, so new measurements can be added to the model afterwards.
+
 == Retrieval parameters
 
 [cols="1,2",options="header"]
@@ -146,6 +151,14 @@ Explicitly handled errors use a JSON object with `code`, `message`, and optional
 |500
 |`DELETE_VALUES_FAILED`
 |Measurement deletion failed.
+
+|500
+|`DELETE_CONTEXT_FAILED`
+|Deleting all measurements of a model failed.
+
+|501
+|`DELETE_CONTEXT_NOT_SUPPORTED`
+|The configured value store cannot delete all measurements of a model.
 |===
 
 Other failures can return a different body.

@@ -94,9 +94,16 @@ class KvinServiceTest {
     override def apply(in: Req): () => Box[LiftResponse] = {
       try {
         Globals.contextModelSet.vend.map(_.getUnitOfWork.begin)
-        // S.request is used in Data.pathToURI therefore the request needs to be initialized here
-        CurrentReq.doWith(in) {
-          super.apply(in)
+        // S.request and S.param are used by the service therefore S needs to be initialized here
+        S.statelessInit(in) {
+          // resolve the context model from the model parameter like the platform does
+          val model = in.param("model").flatMap { m =>
+            Globals.contextModelSet.vend.flatMap(ms => Box.legacyNullTest(ms.getModel(URIs.createURI(m), false)))
+          }
+          val response = Globals.contextModel.doWith(model) {
+            super.apply(in)()
+          }
+          () => response
         }
       } finally {
         Globals.contextModelSet.vend.map(_.getUnitOfWork.end)
@@ -126,6 +133,16 @@ class KvinServiceTest {
   }
 
   val baseUrl = "http://foo.com/linkedfactory/values"
+
+  private def createModel(uri: URI): Unit = {
+    val uow = KvinServiceTest.modelSet.getUnitOfWork
+    uow.begin()
+    try {
+      KvinServiceTest.modelSet.createModel(uri)
+    } finally {
+      uow.end()
+    }
+  }
 
   def toReq(httpRequest: HttpServletRequest): Req = {
     Req(new HTTPRequestServlet(httpRequest, null), Nil, System.nanoTime)
@@ -219,25 +236,104 @@ class KvinServiceTest {
 
   @Test
   def deleteValuesReturnsDeletedCountWithoutEnvelope(): Unit = {
+    val context = URIs.createURI("http://example.org/models/deleteValues")
+    createModel(context)
+
     val postReq = new MockHttpServletRequest(baseUrl) {
       method = "POST"
       body_=(TestData.itemSet, "application/json")
+      override def queryString: String = "model=" + context
     }
     assertEquals(200, kvinRest(toReq(postReq))().map(_.toResponse).openOr(null).code)
 
     val deleteReq = new MockHttpServletRequest(baseUrl) {
       method = "DELETE"
-      parameters = List(("item", "http://example.org/item2"), ("property", "http://example.org/properties/p2"))
+      // use queryString because parameters are not applied for DELETE requests
+      override def queryString: String = "model=" + context +
+        "&item=http://example.org/item2&property=http://example.org/properties/p2" +
+        "&from=1675324127192&to=1675324136198"
       headers = (("Accept", "application/json" :: Nil) :: Nil).toMap
     }
+
+    val item = URIs.createURI("http://example.org/item2")
+    val property = URIs.createURI("http://example.org/properties/p2")
+    def times(): List[Long] = KvinServiceTest.store.fetch(item, property, context, 0)
+      .toList.asScala.map(_.time).toList
+    assertTrue(times().exists(_ >= 1675324127192L))
 
     val response = kvinRest(toReq(deleteReq))().map(_.toResponse).openOr(null)
     assertEquals(200, response.code)
 
     val body = responseBody(response)
-    assertTrue(body.contains("\"deleted\":"))
     assertFalse(body.contains("\"success\":"))
     assertFalse(body.contains("\"code\":"))
+    assertTrue(new ObjectMapper().readTree(body).get("deleted").asLong > 0)
+
+    // only the values within the time bounds are deleted
+    val remaining = times()
+    assertFalse(remaining.isEmpty)
+    assertTrue(remaining.forall(_ < 1675324127192L))
+  }
+
+  @Test
+  def deleteContextDeletesAllValuesOfTheContext(): Unit = {
+    val context = URIs.createURI("http://example.org/models/deleteContext")
+    val otherContext = URIs.createURI("http://example.org/models/keepContext")
+    createModel(context)
+    createModel(otherContext)
+
+    for (c <- List(context, otherContext)) {
+      val postReq = new MockHttpServletRequest(baseUrl) {
+        method = "POST"
+        body_=(TestData.itemSet, "application/json")
+        override def queryString: String = "model=" + c
+      }
+      assertEquals(200, kvinRest(toReq(postReq))().map(_.toResponse).openOr(null).code)
+    }
+    val item = URIs.createURI("http://example.org/item2")
+    assertFalse(KvinServiceTest.store.properties(item, context).toList.isEmpty)
+
+    val deleteReq = new MockHttpServletRequest(baseUrl) {
+      method = "DELETE"
+      // use queryString because parameters are not applied for DELETE requests
+      override def queryString: String = "model=" + context
+      headers = (("Accept", "application/json" :: Nil) :: Nil).toMap
+    }
+    val response = kvinRest(toReq(deleteReq))().map(_.toResponse).openOr(null)
+    assertEquals(200, response.code)
+    val deleted = new ObjectMapper().readTree(responseBody(response)).get("deleted").asLong
+    assertTrue(deleted > 0)
+
+    val all = java.util.List.of[URI]()
+    assertFalse(KvinServiceTest.store.fetch(java.util.List.of(item), all, context,
+      KvinTuple.TIME_MAX_VALUE, 0, 0, 0, null).hasNext)
+    assertTrue(KvinServiceTest.store.fetch(java.util.List.of(item), all, otherContext,
+      KvinTuple.TIME_MAX_VALUE, 0, 0, 0, null).hasNext)
+  }
+
+  @Test
+  def deleteWithTimeBoundsDoesNotDeleteContext(): Unit = {
+    val context = URIs.createURI("http://example.org/models/deleteBounded")
+    createModel(context)
+
+    val postReq = new MockHttpServletRequest(baseUrl) {
+      method = "POST"
+      body_=(TestData.itemSet, "application/json")
+      override def queryString: String = "model=" + context
+    }
+    assertEquals(200, kvinRest(toReq(postReq))().map(_.toResponse).openOr(null).code)
+
+    val deleteReq = new MockHttpServletRequest(baseUrl) {
+      method = "DELETE"
+      override def queryString: String = "model=" + context + "&from=0&to=1"
+      headers = (("Accept", "application/json" :: Nil) :: Nil).toMap
+    }
+    val response = kvinRest(toReq(deleteReq))().map(_.toResponse).openOr(null)
+    assertEquals(200, response.code)
+
+    val item = URIs.createURI("http://example.org/item2")
+    assertTrue(KvinServiceTest.store.fetch(java.util.List.of(item), java.util.List.of[URI](), context,
+      KvinTuple.TIME_MAX_VALUE, 0, 0, 0, null).hasNext)
   }
 
   @Test

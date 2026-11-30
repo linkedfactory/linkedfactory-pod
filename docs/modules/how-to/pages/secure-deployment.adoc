@@ -64,7 +64,7 @@ When writing gateway rules, classify requests by endpoint, not by method:
 
 * `POST /linkedfactory/values` writes measurements when the body is LF JSON or CSV, but reads them when the body is a form (`application/x-www-form-urlencoded`).
 * `POST /sparql` runs a query or an update, depending on its parameters.
-* `DELETE /linkedfactory/values` deletes measurements.
+* `DELETE /linkedfactory/values` deletes measurements. With only the `model` parameter it deletes all measurements of that model.
 
 == Use HTTPS
 
