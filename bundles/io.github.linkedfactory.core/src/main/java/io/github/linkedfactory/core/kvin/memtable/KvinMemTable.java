@@ -121,7 +121,7 @@ public class KvinMemTable implements Kvin {
 	 * mappings of the given ID store, see {@link #KvinMemTable(Path, boolean)}. The store
 	 * creates the IDs of new URIs in the ID store and flushes it before a put returns, but does
 	 * not close it. Several stores, such as the hot stores and the archive of a
-	 * {@link io.github.linkedfactory.core.kvin.partitioned.KvinPartitioned} store, may share
+	 * {@link io.github.linkedfactory.core.kvin.tiered.KvinTiered} store, may share
 	 * an ID store, so that their values have the same IDs. Without an ID store, the store keeps
 	 * its own mappings in its directory.
 	 * <p>

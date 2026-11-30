@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIceberg;
@@ -25,9 +25,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
 /**
- * Tests archiving the hot store of KvinPartitioned into its archive store.
+ * Tests archiving the hot store of KvinTiered into its archive store.
  */
-public class KvinPartitionedArchiveStoreTest {
+public class KvinTieredArchiveStoreTest {
 	static final URI ITEM = URIs.createURI("http://localhost:8080/linkedfactory/demofactory/1");
 	static final URI PROPERTY = URIs.createURI("http://example.org/1");
 
@@ -38,7 +38,7 @@ public class KvinPartitionedArchiveStoreTest {
 
 	@Before
 	public void setup() throws IOException {
-		tempDir = Files.createTempDirectory("kvinPartitionedArchiveStore").toFile();
+		tempDir = Files.createTempDirectory("kvinTieredArchiveStore").toFile();
 	}
 
 	@After
@@ -58,7 +58,7 @@ public class KvinPartitionedArchiveStoreTest {
 
 	@Test
 	public void shouldArchiveIntoIceberg() throws IOException {
-		KvinPartitioned store = new KvinPartitioned(tempDir, null, (Duration) null);
+		KvinTiered store = new KvinTiered(tempDir, null, (Duration) null);
 		try {
 			store.put(generator(1672614000000L).generate());
 			File archivedPath = store.hotStorePath;
@@ -81,7 +81,7 @@ public class KvinPartitionedArchiveStoreTest {
 	@Test
 	public void shouldCloseArchiveStore() throws IOException {
 		mockArchiveStore = mock(Kvin.class);
-		KvinPartitioned store = new KvinPartitioned(tempDir, null, (Duration) null) {
+		KvinTiered store = new KvinTiered(tempDir, null, (Duration) null) {
 			@Override
 			protected Kvin createArchiveStore(KvinIcebergOptions archiveOptions) {
 				// captured locals are not yet available while the super constructor runs
@@ -99,10 +99,10 @@ public class KvinPartitionedArchiveStoreTest {
 				.tableProperty("kvin.compaction.min-files", "4")
 				.cleanUpInterval(Duration.ofMillis(10))
 				.build();
-		KvinPartitioned store = new KvinPartitioned(tempDir, null, options) {
+		KvinTiered store = new KvinTiered(tempDir, null, options) {
 			@Override
 			protected Kvin createArchiveStore(KvinIcebergOptions archiveOptions) {
-				KvinPartitionedArchiveStoreTest.archiveOptions = archiveOptions;
+				KvinTieredArchiveStoreTest.archiveOptions = archiveOptions;
 				return super.createArchiveStore(archiveOptions);
 			}
 		};
@@ -115,7 +115,7 @@ public class KvinPartitionedArchiveStoreTest {
 	@Test
 	public void shouldArchiveToARemoteLocation() throws IOException {
 		String archive = "kvintest:" + new File(tempDir, "remote-archive");
-		KvinPartitioned store = new KvinPartitioned(tempDir, null, KvinIcebergOptions.builder(archive).build());
+		KvinTiered store = new KvinTiered(tempDir, null, KvinIcebergOptions.builder(archive).build());
 		try {
 			store.put(generator(1672614000000L).generate());
 			store.runArchival();

@@ -7,8 +7,8 @@ import io.github.linkedfactory.core.kvin.iceberg.KvinIceberg;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIcebergOptions;
 import io.github.linkedfactory.core.kvin.leveldb.KvinLevelDb;
 import io.github.linkedfactory.core.kvin.memtable.KvinMemTable;
-import io.github.linkedfactory.core.kvin.partitioned.HotStore;
-import io.github.linkedfactory.core.kvin.partitioned.KvinPartitioned;
+import io.github.linkedfactory.core.kvin.tiered.HotStore;
+import io.github.linkedfactory.core.kvin.tiered.KvinTiered;
 import io.github.linkedfactory.core.kvin.util.CsvFormatParser;
 import io.github.linkedfactory.core.kvin.util.JsonFormatParser;
 import io.github.linkedfactory.service.KvinService;
@@ -133,7 +133,7 @@ public class KvinIngestionBenchmark {
 			storeDirectory = directory.toFile();
 			// store = new KvinLevelDb(storeDirectory);
 			// no cyclic archival, as its first run would overlap with the measured writes
-			store = new KvinPartitioned(storeDirectory, null,
+			store = new KvinTiered(storeDirectory, null,
 					KvinIcebergOptions.builder(new File(storeDirectory, "archive").toString()).build(),
 					HotStore.MEMTABLE);
 			// store = new KvinMemTable(directory, false);

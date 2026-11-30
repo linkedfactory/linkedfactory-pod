@@ -5,8 +5,8 @@ import io.github.linkedfactory.core.kvin.KvinTuple;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIceberg;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIcebergOptions;
 import io.github.linkedfactory.core.kvin.leveldb.KvinLevelDb;
-import io.github.linkedfactory.core.kvin.partitioned.HotStore;
-import io.github.linkedfactory.core.kvin.partitioned.KvinPartitioned;
+import io.github.linkedfactory.core.kvin.tiered.HotStore;
+import io.github.linkedfactory.core.kvin.tiered.KvinTiered;
 import io.github.linkedfactory.core.rdf4j.common.BaseFederatedServiceResolver;
 import io.github.linkedfactory.core.rdf4j.kvin.KvinFederatedService;
 import net.enilink.commons.iterator.IExtendedIterator;
@@ -72,40 +72,40 @@ public class KvinThemeBenchmark {
 			}
 		},
 		/**
-		 * A partitioned store with a memtable hot store and without cyclic archival, so all
+		 * A tiered store with a memtable hot store and without cyclic archival, so all
 		 * values are read from the hot store.
 		 */
-		partitioned {
+		tiered {
 			@Override
 			Kvin open(Path dir) throws IOException {
-				return openPartitioned(dir);
+				return openTiered(dir);
 			}
 		},
 		/**
-		 * A partitioned store with a memtable hot store whose values are all archived before
+		 * A tiered store with a memtable hot store whose values are all archived before
 		 * the measurement, so all values are read from the Iceberg archive.
 		 */
-		partitionedArchived {
+		tieredArchived {
 			@Override
 			Kvin open(Path dir) throws IOException {
-				return openPartitioned(dir);
+				return openTiered(dir);
 			}
 
 			@Override
 			void load(Path dir, Kvin kvin, List<List<KvinTuple>> batches) {
 				super.load(dir, kvin, batches);
-				archive(dir, (KvinPartitioned) kvin);
+				archive(dir, (KvinTiered) kvin);
 			}
 		},
 		/**
-		 * A partitioned store with a memtable hot store whose older half of the values, by
+		 * A tiered store with a memtable hot store whose older half of the values, by
 		 * time, is archived before the measurement, so reads merge the values of the hot store
 		 * and the archive.
 		 */
-		partitionedMixed {
+		tieredMixed {
 			@Override
 			Kvin open(Path dir) throws IOException {
-				return openPartitioned(dir);
+				return openTiered(dir);
 			}
 
 			@Override
@@ -119,7 +119,7 @@ public class KvinThemeBenchmark {
 				}
 				long middle = min + (max - min) / 2;
 				super.load(dir, kvin, filter(batches, t -> t.time < middle));
-				archive(dir, (KvinPartitioned) kvin);
+				archive(dir, (KvinTiered) kvin);
 				super.load(dir, kvin, filter(batches, t -> t.time >= middle));
 			}
 		};
@@ -135,8 +135,8 @@ public class KvinThemeBenchmark {
 			}
 		}
 
-		static KvinPartitioned openPartitioned(Path dir) throws IOException {
-			return new KvinPartitioned(dir.toFile(), null,
+		static KvinTiered openTiered(Path dir) throws IOException {
+			return new KvinTiered(dir.toFile(), null,
 					KvinIcebergOptions.builder(dir.resolve("archive").toAbsolutePath().toString()).build(),
 					HotStore.MEMTABLE);
 		}
@@ -145,7 +145,7 @@ public class KvinThemeBenchmark {
 		 * Archives all values of the hot store and fails if they are not archived: a
 		 * successful archival removes the archived hot store, so one hot store remains.
 		 */
-		static void archive(Path dir, KvinPartitioned kvin) {
+		static void archive(Path dir, KvinTiered kvin) {
 			kvin.runArchival();
 			try (Stream<Path> files = Files.list(dir)) {
 				long hotStores = files.filter(f -> f.getFileName().toString().startsWith("hot-")).count();

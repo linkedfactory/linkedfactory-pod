@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
@@ -22,12 +22,12 @@ public class ArchiveRetentionTest {
 	static String itemTemplate = "http://localhost:8080/linkedfactory/demofactory/{}";
 	static String propertyTemplate = "http://example.org/{}";
 	KvinTupleGenerator tupleGenerator;
-	KvinPartitioned kvinPartitioned;
+	KvinTiered kvinTiered;
 	File tempDir;
 
 	@Before
 	public void setup() throws IOException {
-		tempDir = Files.createTempDirectory("kvinPartitioned").toFile();
+		tempDir = Files.createTempDirectory("kvinTiered").toFile();
 		tupleGenerator = new KvinTupleGenerator()
 				.setItems(10)
 				.setPropertiesPerItem(10)
@@ -53,29 +53,29 @@ public class ArchiveRetentionTest {
 		long now = System.currentTimeMillis();
 		long weekDuration = Duration.of(7, ChronoUnit.DAYS).toMillis();
 
-		kvinPartitioned = new KvinPartitioned(tempDir, null, (Duration) null);
+		kvinTiered = new KvinTiered(tempDir, null, (Duration) null);
 
-		kvinPartitioned.put(tupleGenerator.setStartTime(now - weekDuration * 4).generate());
-		kvinPartitioned.put(tupleGenerator.setStartTime(now - weekDuration * 2).generate());
-		kvinPartitioned.put(tupleGenerator.setStartTime(now).generate());
+		kvinTiered.put(tupleGenerator.setStartTime(now - weekDuration * 4).generate());
+		kvinTiered.put(tupleGenerator.setStartTime(now - weekDuration * 2).generate());
+		kvinTiered.put(tupleGenerator.setStartTime(now).generate());
 
-		kvinPartitioned.runArchival();
+		kvinTiered.runArchival();
 
-		assertEquals(2, kvinPartitioned.fetch(item3, property, Kvin.DEFAULT_CONTEXT,
+		assertEquals(2, kvinTiered.fetch(item3, property, Kvin.DEFAULT_CONTEXT,
 				KvinTuple.TIME_MAX_VALUE, now, 2, 0, null).toList().size());
-		assertEquals(2, kvinPartitioned.fetch(item3, property, Kvin.DEFAULT_CONTEXT,
+		assertEquals(2, kvinTiered.fetch(item3, property, Kvin.DEFAULT_CONTEXT,
 				now - weekDuration * 2, 0, 2, 0, null).toList().size());
 
-		kvinPartitioned.close();
+		kvinTiered.close();
 
-		kvinPartitioned = new KvinPartitioned(tempDir, null, Duration.of(7, ChronoUnit.DAYS));
-		kvinPartitioned.runArchival();
+		kvinTiered = new KvinTiered(tempDir, null, Duration.of(7, ChronoUnit.DAYS));
+		kvinTiered.runArchival();
 
-		assertEquals(2, kvinPartitioned.fetch(item3, property, Kvin.DEFAULT_CONTEXT,
+		assertEquals(2, kvinTiered.fetch(item3, property, Kvin.DEFAULT_CONTEXT,
 				KvinTuple.TIME_MAX_VALUE, now, 2, 0, null).toList().size());
-		assertEquals(0, kvinPartitioned.fetch(item3, property, Kvin.DEFAULT_CONTEXT,
+		assertEquals(0, kvinTiered.fetch(item3, property, Kvin.DEFAULT_CONTEXT,
 				now - weekDuration * 2, 0, 2, 0, null).toList().size());
 
-		kvinPartitioned.close();
+		kvinTiered.close();
 	}
 }

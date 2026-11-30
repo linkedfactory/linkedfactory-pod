@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
@@ -22,11 +22,11 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 
 /**
- * Tests that KvinPartitioned merges the values of the hot stores and the archive, for both
+ * Tests that KvinTiered merges the values of the hot stores and the archive, for both
  * types of hot stores, which use the IDs of the archive.
  */
 @RunWith(Parameterized.class)
-public class KvinPartitionedMergeTest {
+public class KvinTieredMergeTest {
 	static final URI ITEM = URIs.createURI("http://example.org/machine");
 	static final URI CHILD = URIs.createURI("http://example.org/machine/axis");
 	static final URI PROPERTY = URIs.createURI("http://example.org/temperature");
@@ -39,16 +39,16 @@ public class KvinPartitionedMergeTest {
 
 	final HotStore.Factory factory;
 	File tempDir;
-	KvinPartitioned store;
+	KvinTiered store;
 
-	public KvinPartitionedMergeTest(String name, HotStore.Factory factory) {
+	public KvinTieredMergeTest(String name, HotStore.Factory factory) {
 		this.factory = factory;
 	}
 
 	@Before
 	public void setup() throws IOException {
-		tempDir = Files.createTempDirectory("kvinPartitionedMerge").toFile();
-		store = new KvinPartitioned(tempDir, null,
+		tempDir = Files.createTempDirectory("kvinTieredMerge").toFile();
+		store = new KvinTiered(tempDir, null,
 				KvinIcebergOptions.builder(new File(tempDir, "archive").toString()).build(), factory);
 	}
 

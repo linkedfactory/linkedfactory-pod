@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;

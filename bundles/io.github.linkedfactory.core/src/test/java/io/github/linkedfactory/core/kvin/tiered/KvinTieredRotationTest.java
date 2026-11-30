@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
@@ -42,7 +42,7 @@ import static org.mockito.Mockito.when;
 /**
  * Tests archiving hot stores when they reach their maximum size.
  */
-public class KvinPartitionedRotationTest {
+public class KvinTieredRotationTest {
 	static final URI ITEM = URIs.createURI("http://example.org/item");
 	static final URI PROPERTY = URIs.createURI("http://example.org/property");
 	// a few hundred values fill a hot store of this size
@@ -52,13 +52,13 @@ public class KvinPartitionedRotationTest {
 	static Kvin archive;
 
 	File tempDir;
-	KvinPartitioned store;
+	KvinTiered store;
 	ExecutorService executor;
 	long nextTime = 1;
 
 	@Before
 	public void setup() throws IOException {
-		tempDir = Files.createTempDirectory("kvinPartitionedRotation").toFile();
+		tempDir = Files.createTempDirectory("kvinTieredRotation").toFile();
 		executor = Executors.newCachedThreadPool();
 	}
 
@@ -76,8 +76,8 @@ public class KvinPartitionedRotationTest {
 		return KvinIcebergOptions.builder(new File(tempDir, "archive").toString()).build();
 	}
 
-	KvinPartitioned openWithMockedArchive(HotStore.Factory factory) throws IOException {
-		return new KvinPartitioned(tempDir, null, archiveOptions(), factory, MAX_SIZE) {
+	KvinTiered openWithMockedArchive(HotStore.Factory factory) throws IOException {
+		return new KvinTiered(tempDir, null, archiveOptions(), factory, MAX_SIZE) {
 			@Override
 			protected Kvin createArchiveStore(KvinIcebergOptions archiveOptions) {
 				return archive;
@@ -132,7 +132,7 @@ public class KvinPartitionedRotationTest {
 
 	@Test
 	public void archivesAFullHotStore() throws Exception {
-		store = new KvinPartitioned(tempDir, null, archiveOptions(), HotStore.MEMTABLE, MAX_SIZE);
+		store = new KvinTiered(tempDir, null, archiveOptions(), HotStore.MEMTABLE, MAX_SIZE);
 		List<KvinTuple> tuples = fullStore();
 		store.put(tuples);
 
@@ -227,7 +227,7 @@ public class KvinPartitionedRotationTest {
 		store.put(fullStore());
 		assertTrue(started.await(30, TimeUnit.SECONDS));
 
-		KvinPartitioned closing = store;
+		KvinTiered closing = store;
 		store = null;
 		Future<?> closed = executor.submit(closing::close);
 		assertThrows(TimeoutException.class, () -> closed.get(300, TimeUnit.MILLISECONDS));
@@ -243,6 +243,6 @@ public class KvinPartitionedRotationTest {
 	@Test
 	public void rejectsANegativeMaximumSize() {
 		assertThrows(IllegalArgumentException.class,
-				() -> new KvinPartitioned(tempDir, null, archiveOptions(), HotStore.MEMTABLE, -1));
+				() -> new KvinTiered(tempDir, null, archiveOptions(), HotStore.MEMTABLE, -1));
 	}
 }

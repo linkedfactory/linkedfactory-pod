@@ -8,5 +8,5 @@
 <> <defaultModel> <http://linkedfactory.github.io/data/> .
 <> <store> [ a <KvinLevelDb> ; <location> "linkedfactory-valuestore" ] .
 
-# <> <store> [ a <KvinPartitioned> ; <location> "linkedfactory-partitioned" ; <archiveInterval> "P7D" ; <retentionPeriod> "P30D"] .
+# <> <store> [ a <KvinTiered> ; <location> "linkedfactory-tiered" ; <archiveInterval> "P7D" ; <retentionPeriod> "P30D"] .
 # <> <store> [ a <KvinIceberg> ; <location> "linkedfactory-iceberg" ] .

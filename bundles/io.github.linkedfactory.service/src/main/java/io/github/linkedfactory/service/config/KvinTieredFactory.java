@@ -2,8 +2,8 @@ package io.github.linkedfactory.service.config;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIcebergOptions;
-import io.github.linkedfactory.core.kvin.partitioned.HotStore;
-import io.github.linkedfactory.core.kvin.partitioned.KvinPartitioned;
+import io.github.linkedfactory.core.kvin.tiered.HotStore;
+import io.github.linkedfactory.core.kvin.tiered.KvinTiered;
 import net.enilink.composition.annotations.Iri;
 import net.enilink.komma.core.ILiteral;
 import org.slf4j.Logger;
@@ -13,14 +13,14 @@ import java.io.File;
 import java.io.IOException;
 import java.time.Duration;
 
-@Iri("plugin://io.github.linkedfactory.service/data/KvinPartitioned")
-public abstract class KvinPartitionedFactory extends KvinLevelDbFactory {
-	private static final Logger log = LoggerFactory.getLogger(KvinPartitionedFactory.class);
+@Iri("plugin://io.github.linkedfactory.service/data/KvinTiered")
+public abstract class KvinTieredFactory extends KvinLevelDbFactory {
+	private static final Logger log = LoggerFactory.getLogger(KvinTieredFactory.class);
 
 	@Override
 	public Kvin create() {
 		try {
-			File path = getStorePathOr("linkedfactory-partition");
+			File path = getStorePathOr("linkedfactory-tiered");
 			ILiteral archiveInterval = getArchiveInterval();
 			log.info("Using path: {} for archiving", path);
 
@@ -30,7 +30,7 @@ public abstract class KvinPartitionedFactory extends KvinLevelDbFactory {
 			}
 			HotStore.Factory hotStoreFactory = hotStoreFactory();
 			long maxHotStoreSize = maxHotStoreSize();
-			return new KvinPartitioned(path, archiveIntervalDuration, archiveOptions(path), hotStoreFactory,
+			return new KvinTiered(path, archiveIntervalDuration, archiveOptions(path), hotStoreFactory,
 					maxHotStoreSize);
 		} catch (IOException e) {
 			throw new RuntimeException(e);

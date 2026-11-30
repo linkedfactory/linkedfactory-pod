@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
@@ -23,37 +23,37 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 @Ignore
-public class KvinPartitionedTest {
+public class KvinTieredTest {
 	static String itemTemplate = "http://localhost:8080/linkedfactory/demofactory/{}";
 	static String propertyTemplate = "http://example.org/{}";
 	KvinTupleGenerator tupleGenerator;
-	KvinPartitioned kvinPartitioned;
+	KvinTiered kvinTiered;
 	File tempDir;
 
 	@Before
 	public void setup() throws IOException {
-		tempDir = Files.createTempDirectory("kvinPartitioned").toFile();
+		tempDir = Files.createTempDirectory("kvinTiered").toFile();
 		tupleGenerator = new KvinTupleGenerator()
 				.setItems(10)
 				.setPropertiesPerItem(10)
 				.setValuesPerProperty(10)
 				.setItemPattern(itemTemplate)
 				.setPropertyPattern(propertyTemplate);
-		kvinPartitioned = new KvinPartitioned(tempDir);
+		kvinTiered = new KvinTiered(tempDir);
 	}
 
 	@After
 	public void cleanup() throws IOException {
-		kvinPartitioned.close();
+		kvinTiered.close();
 		FileUtils.deleteDirectory(tempDir);
 	}
 
 	@Test
 	public void shouldDoPut() throws ExecutionException, InterruptedException {
-		// continuing incremental put on kvinPartitioned
-		kvinPartitioned.put(tupleGenerator.setStartTime(1672614000000L).generate());
-		kvinPartitioned.put(tupleGenerator.setStartTime(1673218800000L).generate());
-		IExtendedIterator<KvinTuple> storeIterator = kvinPartitioned.hotStore.fetchAll();
+		// continuing incremental put on kvinTiered
+		kvinTiered.put(tupleGenerator.setStartTime(1672614000000L).generate());
+		kvinTiered.put(tupleGenerator.setStartTime(1673218800000L).generate());
+		IExtendedIterator<KvinTuple> storeIterator = kvinTiered.hotStore.fetchAll();
 		int recordCount = 0;
 		while (storeIterator.hasNext()) {
 			storeIterator.next();
@@ -61,13 +61,13 @@ public class KvinPartitionedTest {
 		}
 		assertEquals(2000, recordCount);
 
-		kvinPartitioned.runArchival();
-		kvinPartitioned.put(tupleGenerator.setStartTime(1673823600000L).generate());
+		kvinTiered.runArchival();
+		kvinTiered.put(tupleGenerator.setStartTime(1673823600000L).generate());
 
-		assertTrue(new File(kvinPartitioned.archiveLocation).listFiles().length > 0); // main folder
-		assertTrue(new File(kvinPartitioned.archiveLocation, "iceberg/metadata").isDirectory()); // Iceberg value table
+		assertTrue(new File(kvinTiered.archiveLocation).listFiles().length > 0); // main folder
+		assertTrue(new File(kvinTiered.archiveLocation, "iceberg/metadata").isDirectory()); // Iceberg value table
 
-		storeIterator = kvinPartitioned.hotStore.fetchAll();
+		storeIterator = kvinTiered.hotStore.fetchAll();
 		recordCount = 0;
 		while (storeIterator.hasNext()) {
 			storeIterator.next();
@@ -78,17 +78,17 @@ public class KvinPartitionedTest {
 
 	@Test
 	public void shouldDoFetch() throws ExecutionException, InterruptedException {
-		kvinPartitioned.put(tupleGenerator.setStartTime(1672614000000L).generate());
-		kvinPartitioned.runArchival();
-		kvinPartitioned.put(tupleGenerator.setStartTime(1673218800000L).generate());
+		kvinTiered.put(tupleGenerator.setStartTime(1672614000000L).generate());
+		kvinTiered.runArchival();
+		kvinTiered.put(tupleGenerator.setStartTime(1673218800000L).generate());
 
 		URI item = URIs.createURI("http://localhost:8080/linkedfactory/demofactory/" + 1);
-		IExtendedIterator<KvinTuple> tuples = kvinPartitioned.fetch(item,
+		IExtendedIterator<KvinTuple> tuples = kvinTiered.fetch(item,
 				URIs.createURI("http://example.org/unknown-property"), Kvin.DEFAULT_CONTEXT, 0);
 		assertNotNull(tuples);
 		assertEquals(0, tuples.toList().size());
 
-		tuples = kvinPartitioned.fetch(item,
+		tuples = kvinTiered.fetch(item,
 				URIs.createURI("http://example.org/1"), Kvin.DEFAULT_CONTEXT, 0);
 		assertNotNull(tuples);
 		assertTrue(tuples.toList().size() > 0);
@@ -96,12 +96,12 @@ public class KvinPartitionedTest {
 
 	@Test
 	public void shouldFetchProperties() throws ExecutionException, InterruptedException {
-		kvinPartitioned.put(tupleGenerator.setStartTime(1672614000000L).generate());
-		kvinPartitioned.runArchival();
-		kvinPartitioned.put(tupleGenerator.setStartTime(1673218800000L).generate());
+		kvinTiered.put(tupleGenerator.setStartTime(1672614000000L).generate());
+		kvinTiered.runArchival();
+		kvinTiered.put(tupleGenerator.setStartTime(1673218800000L).generate());
 
 		URI item = URIs.createURI("http://localhost:8080/linkedfactory/demofactory/" + 5);
-		IExtendedIterator<URI> properties = kvinPartitioned.properties(item, null);
+		IExtendedIterator<URI> properties = kvinTiered.properties(item, null);
 
 		assertNotNull(properties);
 		assertTrue(properties.toList().size() > 0);
@@ -109,25 +109,25 @@ public class KvinPartitionedTest {
 
 	@Test
 	public void testMultiThreading() throws InterruptedException {
-		kvinPartitioned.put(tupleGenerator.setStartTime(1672614000000L).generate());
+		kvinTiered.put(tupleGenerator.setStartTime(1672614000000L).generate());
 
 		URI item = URIs.createURI("http://localhost:8080/linkedfactory/demofactory/" + 1);
 		URI item2 = URIs.createURI("http://localhost:8080/linkedfactory/demofactory/" + 2);
 		URI item3 = URIs.createURI("http://localhost:8080/linkedfactory/demofactory/" + 3);
 		URI property = URIs.createURI("http://example.org/" + 1);
-		IExtendedIterator<KvinTuple> it1 = kvinPartitioned.fetch(item, property, Kvin.DEFAULT_CONTEXT, 2);
+		IExtendedIterator<KvinTuple> it1 = kvinTiered.fetch(item, property, Kvin.DEFAULT_CONTEXT, 2);
 		it1.hasNext();
 
 		Thread archiver = new Thread(() -> {
 			System.out.println("start archival");
-			kvinPartitioned.runArchival();
+			kvinTiered.runArchival();
 			System.out.println("finished archival");
 		});
 		archiver.start();
 
 		for (KvinTuple t1 : it1) {
 			System.out.println("t1: " + t1);
-			IExtendedIterator<KvinTuple> it2 = kvinPartitioned.fetch(item2, property, Kvin.DEFAULT_CONTEXT, 1);
+			IExtendedIterator<KvinTuple> it2 = kvinTiered.fetch(item2, property, Kvin.DEFAULT_CONTEXT, 1);
 			while (it2.hasNext()) {
 				System.out.println("t2: " + it2.next());
 			}
@@ -135,7 +135,7 @@ public class KvinPartitionedTest {
 
 		Thread.sleep(10);
 
-		for (KvinTuple t3 : kvinPartitioned.fetch(item3, property, Kvin.DEFAULT_CONTEXT, 2)) {
+		for (KvinTuple t3 : kvinTiered.fetch(item3, property, Kvin.DEFAULT_CONTEXT, 2)) {
 			System.out.println("t3: " + t3);
 		}
 

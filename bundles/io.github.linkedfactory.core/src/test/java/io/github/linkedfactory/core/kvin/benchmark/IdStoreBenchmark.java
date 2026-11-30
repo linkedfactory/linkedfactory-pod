@@ -67,7 +67,7 @@ public class IdStoreBenchmark {
 			}
 		},
 		/**
-		 * Iceberg with the local copy of the mappings, as used by KvinPartitioned.
+		 * Iceberg with the local copy of the mappings, as used by KvinTiered.
 		 */
 		icebergCopy {
 			@Override

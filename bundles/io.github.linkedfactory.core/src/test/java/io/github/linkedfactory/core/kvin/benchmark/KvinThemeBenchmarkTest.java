@@ -16,7 +16,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 
 /**
- * Checks that the partitioned store types of {@link KvinThemeBenchmark} return the same values
+ * Checks that the tiered store types of {@link KvinThemeBenchmark} return the same values
  * as LevelDB, whether the values are in the hot store, the archive, or both.
  */
 public class KvinThemeBenchmarkTest {
@@ -24,12 +24,12 @@ public class KvinThemeBenchmarkTest {
 	}
 
 	@Test
-	public void partitionedStoresReturnTheValuesOfLevelDb() throws Exception {
+	public void tieredStoresReturnTheValuesOfLevelDb() throws Exception {
 		for (Theme theme : Theme.values()) {
 			Results expected = results(StoreType.leveldb, theme);
 			assertFalse(expected.fetch().isEmpty());
-			for (StoreType store : List.of(StoreType.partitioned, StoreType.partitionedArchived,
-					StoreType.partitionedMixed)) {
+			for (StoreType store : List.of(StoreType.tiered, StoreType.tieredArchived,
+					StoreType.tieredMixed)) {
 				Results actual = results(store, theme);
 				assertEquals(store + " " + theme + " query", expected.query(), actual.query());
 				assertEquals(store + " " + theme + " fetch", expected.fetch(), actual.fetch());

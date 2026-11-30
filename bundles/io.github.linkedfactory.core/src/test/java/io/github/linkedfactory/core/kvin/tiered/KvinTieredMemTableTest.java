@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
@@ -23,20 +23,20 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Tests KvinPartitioned with KvinMemTable hot stores.
+ * Tests KvinTiered with KvinMemTable hot stores.
  */
-public class KvinPartitionedMemTableTest {
+public class KvinTieredMemTableTest {
 	static final URI ITEM = URIs.createURI("http://example.org/machine");
 	static final URI CHILD = URIs.createURI("http://example.org/machine/axis");
 	static final URI PROPERTY = URIs.createURI("http://example.org/temperature");
 	static final URI OTHER_PROPERTY = URIs.createURI("http://example.org/pressure");
 
 	File tempDir;
-	KvinPartitioned store;
+	KvinTiered store;
 
 	@Before
 	public void setup() throws IOException {
-		tempDir = Files.createTempDirectory("kvinPartitionedMemTable").toFile();
+		tempDir = Files.createTempDirectory("kvinTieredMemTable").toFile();
 		store = open();
 	}
 
@@ -46,8 +46,8 @@ public class KvinPartitionedMemTableTest {
 		FileUtils.deleteDirectory(tempDir);
 	}
 
-	KvinPartitioned open() throws IOException {
-		return new KvinPartitioned(tempDir, null,
+	KvinTiered open() throws IOException {
+		return new KvinTiered(tempDir, null,
 				KvinIcebergOptions.builder(new File(tempDir, "archive").toString()).build(), HotStore.MEMTABLE);
 	}
 

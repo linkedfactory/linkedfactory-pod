@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
@@ -12,7 +12,7 @@ import java.io.IOException;
 import java.util.NoSuchElementException;
 
 /**
- * The store of a {@link KvinPartitioned} store that receives new values. An archival run
+ * The store of a {@link KvinTiered} store that receives new values. An archival run
  * copies all values of the hot store into the archive and then removes the hot store.
  */
 public interface HotStore extends Kvin {
@@ -53,7 +53,7 @@ public interface HotStore extends Kvin {
 
 	/**
 	 * Returns the approximate number of bytes of the stored values, or -1 if it is unknown.
-	 * {@link KvinPartitioned} archives a hot store when it reaches the maximum size, so only
+	 * {@link KvinTiered} archives a hot store when it reaches the maximum size, so only
 	 * hot stores of a known size are archived by size.
 	 */
 	default long sizeInBytes() {
@@ -106,7 +106,7 @@ public interface HotStore extends Kvin {
 	}
 
 	/**
-	 * Opens the hot stores of a {@link KvinPartitioned} store.
+	 * Opens the hot stores of a {@link KvinTiered} store.
 	 */
 	@FunctionalInterface
 	interface Factory {

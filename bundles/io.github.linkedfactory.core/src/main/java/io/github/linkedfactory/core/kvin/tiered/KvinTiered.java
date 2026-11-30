@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinException;
@@ -36,11 +36,11 @@ import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-public class KvinPartitioned implements Kvin {
-	static final Logger log = LoggerFactory.getLogger(KvinPartitioned.class);
+public class KvinTiered implements Kvin {
+	static final Logger log = LoggerFactory.getLogger(KvinTiered.class);
 	// starts the cyclic archivals of all stores; a daemon thread, as it is never shut down
 	private static final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1, task -> {
-		Thread thread = new Thread(task, "kvin-partitioned-scheduler");
+		Thread thread = new Thread(task, "kvin-tiered-scheduler");
 		thread.setDaemon(true);
 		return thread;
 	});
@@ -75,7 +75,7 @@ public class KvinPartitioned implements Kvin {
 	private final Object archivalEnded = new Object();
 	// runs the archivals that full hot stores request
 	private final ExecutorService archiver = Executors.newSingleThreadExecutor(task -> {
-		Thread thread = new Thread(task, "kvin-partitioned-archival");
+		Thread thread = new Thread(task, "kvin-tiered-archival");
 		thread.setDaemon(true);
 		return thread;
 	});
@@ -86,11 +86,11 @@ public class KvinPartitioned implements Kvin {
 
 	ReadWriteLockManager lockManager = new ReadPrefReadWriteLockManager(true, 5000);
 
-	public KvinPartitioned(File path) throws IOException {
+	public KvinTiered(File path) throws IOException {
 		this(path, null, (Duration) null);
 	}
 
-	public KvinPartitioned(File path, Duration archiveInterval, Duration retentionPeriod) throws IOException {
+	public KvinTiered(File path, Duration archiveInterval, Duration retentionPeriod) throws IOException {
 		this(path, archiveInterval, KvinIcebergOptions.builder(new File(path, "archive").toString())
 				.retentionPeriod(retentionPeriod).build());
 	}
@@ -102,7 +102,7 @@ public class KvinPartitioned implements Kvin {
 	 * {@code s3a://bucket/archive}. The cleanup interval is ignored: the archive is cleaned
 	 * up after each archival run.
 	 */
-	public KvinPartitioned(File path, Duration archiveInterval, KvinIcebergOptions archiveOptions) throws IOException {
+	public KvinTiered(File path, Duration archiveInterval, KvinIcebergOptions archiveOptions) throws IOException {
 		this(path, archiveInterval, archiveOptions, HotStore.LEVELDB);
 	}
 
@@ -113,7 +113,7 @@ public class KvinPartitioned implements Kvin {
 	 * and {@code current-archive} of earlier versions are used until they are archived. The
 	 * same factory must be used each time the store is opened.
 	 */
-	public KvinPartitioned(File path, Duration archiveInterval, KvinIcebergOptions archiveOptions,
+	public KvinTiered(File path, Duration archiveInterval, KvinIcebergOptions archiveOptions,
 	                       HotStore.Factory hotStoreFactory) throws IOException {
 		this(path, archiveInterval, archiveOptions, hotStoreFactory, 0);
 	}
@@ -125,7 +125,7 @@ public class KvinPartitioned implements Kvin {
 	 * reaches the size before the archival ends, writes wait for the end of the archival, so
 	 * the hot stores hold at most about twice the size.
 	 */
-	public KvinPartitioned(File path, Duration archiveInterval, KvinIcebergOptions archiveOptions,
+	public KvinTiered(File path, Duration archiveInterval, KvinIcebergOptions archiveOptions,
 	                       HotStore.Factory hotStoreFactory, long maxHotStoreSize) throws IOException {
 		if (maxHotStoreSize < 0) {
 			throw new IllegalArgumentException("The maximum hot store size must not be negative: " + maxHotStoreSize);

@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
@@ -28,18 +28,18 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Tests how KvinPartitioned starts new hot stores and opens the hot store directories.
+ * Tests how KvinTiered starts new hot stores and opens the hot store directories.
  */
-public class KvinPartitionedHotStoreSwapTest {
+public class KvinTieredHotStoreSwapTest {
 	static final URI ITEM = URIs.createURI("http://example.org/machine");
 	static final URI PROPERTY = URIs.createURI("http://example.org/temperature");
 
 	File tempDir;
-	KvinPartitioned store;
+	KvinTiered store;
 
 	@Before
 	public void setup() throws IOException {
-		tempDir = Files.createTempDirectory("kvinPartitionedHotStoreSwap").toFile();
+		tempDir = Files.createTempDirectory("kvinTieredHotStoreSwap").toFile();
 	}
 
 	@After
@@ -50,8 +50,8 @@ public class KvinPartitionedHotStoreSwapTest {
 		FileUtils.deleteDirectory(tempDir);
 	}
 
-	KvinPartitioned open(HotStore.Factory factory) throws IOException {
-		return new KvinPartitioned(tempDir, null,
+	KvinTiered open(HotStore.Factory factory) throws IOException {
+		return new KvinTiered(tempDir, null,
 				KvinIcebergOptions.builder(new File(tempDir, "archive").toString()).build(), factory);
 	}
 
@@ -65,7 +65,7 @@ public class KvinPartitionedHotStoreSwapTest {
 
 	List<String> hotStoreDirectories() {
 		File[] files = tempDir.listFiles(file -> file.isDirectory() && !file.getName().equals("archive")
-				&& !file.getName().equals(KvinPartitioned.ID_CACHE_DIRECTORY));
+				&& !file.getName().equals(KvinTiered.ID_CACHE_DIRECTORY));
 		return java.util.Arrays.stream(files).map(File::getName).sorted().toList();
 	}
 

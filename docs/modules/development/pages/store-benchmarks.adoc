@@ -8,7 +8,7 @@ Each benchmark class has a `main` method that takes the usual JMH arguments.
 |===
 |Benchmark |Measures
 |`KvinWriteReadBenchmark` |Write throughput and read latency of `KvinLevelDb` and `KvinIceberg`, with 1,000,000 preloaded values
-|`KvinThemeBenchmark` |A SPARQL query and a fetch of one item, for the themes `process`, `machine`, and `sensors`, on LevelDB, Iceberg, and `KvinPartitioned` with memtable hot stores
+|`KvinThemeBenchmark` |A SPARQL query and a fetch of one item, for the themes `process`, `machine`, and `sensors`, on LevelDB, Iceberg, and `KvinTiered` with memtable hot stores
 |`IdStoreBenchmark` |Creating URI-IDs and looking them up, in `LevelDbIdStore` and `IcebergIdStore` with and without a local copy of the mappings
 |===
 
@@ -37,11 +37,11 @@ Select store types and themes with `-p`, and shorten the iterations with `-w` an
 ----
 java -cp target/test-classes:target/classes:$(cat target/benchmark-classpath.txt) \
   io.github.linkedfactory.core.kvin.benchmark.KvinThemeBenchmark \
-  -p store=leveldb,partitioned -p theme=process
+  -p store=leveldb,tiered -p theme=process
 ----
 
-`KvinThemeBenchmark` has the store types `leveldb`, `iceberg`, `partitioned` (all values in the hot store), `partitionedArchived` (all values in the archive), and `partitionedMixed` (the older half of the values in the archive).
-`IdStoreBenchmark` has the store types `leveldb`, `iceberg`, and `icebergCopy`, which is `IcebergIdStore` with a local copy of the mappings, as `KvinPartitioned` uses it.
+`KvinThemeBenchmark` has the store types `leveldb`, `iceberg`, `tiered` (all values in the hot store), `tieredArchived` (all values in the archive), and `tieredMixed` (the older half of the values in the archive).
+`IdStoreBenchmark` has the store types `leveldb`, `iceberg`, and `icebergCopy`, which is `IcebergIdStore` with a local copy of the mappings, as `KvinTiered` uses it.
 
 == URI-ID store results
 

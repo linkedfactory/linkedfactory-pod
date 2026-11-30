@@ -1,4 +1,4 @@
-package io.github.linkedfactory.core.kvin.partitioned;
+package io.github.linkedfactory.core.kvin.tiered;
 
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
@@ -17,12 +17,12 @@ import static org.junit.Assert.assertTrue;
 /**
  * Tests the thread that starts the cyclic archivals.
  */
-public class KvinPartitionedSchedulerTest {
+public class KvinTieredSchedulerTest {
 	File tempDir;
 
 	@Before
 	public void setup() throws IOException {
-		tempDir = Files.createTempDirectory("kvinPartitionedScheduler").toFile();
+		tempDir = Files.createTempDirectory("kvinTieredScheduler").toFile();
 	}
 
 	@After
@@ -32,10 +32,10 @@ public class KvinPartitionedSchedulerTest {
 
 	@Test
 	public void cyclicArchivalDoesNotKeepJvmAlive() throws IOException {
-		KvinPartitioned store = new KvinPartitioned(tempDir, Duration.ofHours(1), (Duration) null);
+		KvinTiered store = new KvinTiered(tempDir, Duration.ofHours(1), (Duration) null);
 		try {
 			List<Thread> schedulerThreads = Thread.getAllStackTraces().keySet().stream()
-					.filter(thread -> thread.getName().equals("kvin-partitioned-scheduler"))
+					.filter(thread -> thread.getName().equals("kvin-tiered-scheduler"))
 					.toList();
 			assertFalse("The cyclic archival must run on the scheduler thread", schedulerThreads.isEmpty());
 			for (Thread thread : schedulerThreads) {

@@ -1,7 +1,7 @@
 package io.github.linkedfactory.service.config;
 
 import io.github.linkedfactory.core.kvin.KvinTuple;
-import io.github.linkedfactory.core.kvin.partitioned.KvinPartitioned;
+import io.github.linkedfactory.core.kvin.tiered.KvinTiered;
 import net.enilink.komma.core.ILiteral;
 import net.enilink.komma.core.Literal;
 import net.enilink.komma.core.URIs;
@@ -19,7 +19,7 @@ import java.util.Map;
 
 import static org.junit.Assert.*;
 
-public class KvinPartitionedFactoryTest {
+public class KvinTieredFactoryTest {
 	private static final String SPEC = """
 			{"spec-id":0,"fields":[{"name":"item_bucket","transform":"bucket[8]","source-id":1,"field-id":1000}]}
 			""";
@@ -32,13 +32,13 @@ public class KvinPartitionedFactoryTest {
 	private String maxHotStoreSize;
 	private String hotStoreSyncWrites;
 
-	private KvinPartitionedFactory factory(String retentionPeriod, String partitionSpec, String tableProperties) {
+	private KvinTieredFactory factory(String retentionPeriod, String partitionSpec, String tableProperties) {
 		return factory(retentionPeriod, partitionSpec, tableProperties, null, null);
 	}
 
-	private KvinPartitionedFactory factory(String retentionPeriod, String partitionSpec, String tableProperties,
+	private KvinTieredFactory factory(String retentionPeriod, String partitionSpec, String tableProperties,
 			String archiveLocation, String hadoopProperties) {
-		return new KvinPartitionedFactory() {
+		return new KvinTieredFactory() {
 			@Override
 			public String getLocation() {
 				return temporary.getRoot().getAbsolutePath();
@@ -102,9 +102,9 @@ public class KvinPartitionedFactoryTest {
 
 	@Test
 	public void opensTheArchiveWithItsSettings() throws Exception {
-		var item = URIs.createURI("urn:partitioned:item");
-		var property = URIs.createURI("urn:partitioned:property");
-		try (var store = (KvinPartitioned) factory("P30D", SPEC, "kvin.compaction.min-files=4").create()) {
+		var item = URIs.createURI("urn:tiered:item");
+		var property = URIs.createURI("urn:tiered:property");
+		try (var store = (KvinTiered) factory("P30D", SPEC, "kvin.compaction.min-files=4").create()) {
 			store.put(new KvinTuple(null, item, property, System.currentTimeMillis(), 42));
 			store.runArchival();
 			try (var rows = store.fetch(item, property, null, 0)) {
@@ -130,9 +130,9 @@ public class KvinPartitionedFactoryTest {
 	@Test
 	public void archivesToTheConfiguredLocation() throws Exception {
 		File archive = temporary.newFolder("elsewhere");
-		var item = URIs.createURI("urn:partitioned:item");
-		var property = URIs.createURI("urn:partitioned:property");
-		try (var store = (KvinPartitioned) factory(null, null, null, archive.toString(), null).create()) {
+		var item = URIs.createURI("urn:tiered:item");
+		var property = URIs.createURI("urn:tiered:property");
+		try (var store = (KvinTiered) factory(null, null, null, archive.toString(), null).create()) {
 			store.put(new KvinTuple(null, item, property, 1, 42));
 			store.runArchival();
 		}
@@ -162,8 +162,8 @@ public class KvinPartitionedFactoryTest {
 	@Test
 	public void usesLevelDbHotStoresByDefault() throws Exception {
 		try (var store = factory(null, null, null).create()) {
-			store.put(new KvinTuple(null, URIs.createURI("urn:partitioned:item"),
-					URIs.createURI("urn:partitioned:property"), 1, 42));
+			store.put(new KvinTuple(null, URIs.createURI("urn:tiered:item"),
+					URIs.createURI("urn:tiered:property"), 1, 42));
 		}
 		assertTrue("LevelDB keeps its databases in the directory", new File(currentHotStore(), "values/CURRENT").exists());
 		assertFalse(new File(currentHotStore(), "entries_0.dat").exists());
@@ -173,8 +173,8 @@ public class KvinPartitionedFactoryTest {
 	public void usesMemTableHotStores() throws Exception {
 		hotStore = "MemTable";
 		try (var store = factory(null, null, null).create()) {
-			store.put(new KvinTuple(null, URIs.createURI("urn:partitioned:item"),
-					URIs.createURI("urn:partitioned:property"), 1, 42));
+			store.put(new KvinTuple(null, URIs.createURI("urn:tiered:item"),
+					URIs.createURI("urn:tiered:property"), 1, 42));
 		}
 		assertTrue(new File(currentHotStore(), "entries_0.dat").exists());
 		assertFalse(new File(currentHotStore(), "values").exists());
@@ -184,9 +184,9 @@ public class KvinPartitionedFactoryTest {
 	public void archivesAFullMemTableHotStore() throws Exception {
 		hotStore = "memtable";
 		maxHotStoreSize = "4096";
-		var item = URIs.createURI("urn:partitioned:item");
-		var property = URIs.createURI("urn:partitioned:property");
-		try (var store = (KvinPartitioned) factory(null, null, null).create()) {
+		var item = URIs.createURI("urn:tiered:item");
+		var property = URIs.createURI("urn:tiered:property");
+		try (var store = (KvinTiered) factory(null, null, null).create()) {
 			List<KvinTuple> tuples = new java.util.ArrayList<>();
 			for (int i = 1; i <= 500; i++) {
 				tuples.add(new KvinTuple(null, item, property, i, (double) i));
@@ -239,8 +239,8 @@ public class KvinPartitionedFactoryTest {
 
 		// the configured store uses the setting
 		hotStoreSyncWrites = "true";
-		var item = URIs.createURI("urn:partitioned:item");
-		var property = URIs.createURI("urn:partitioned:property");
+		var item = URIs.createURI("urn:tiered:item");
+		var property = URIs.createURI("urn:tiered:property");
 		try (var store = factory(null, null, null).create()) {
 			store.put(new KvinTuple(null, item, property, 1, 42));
 			assertEquals(1, store.fetch(item, property, null, 0).toList().size());
