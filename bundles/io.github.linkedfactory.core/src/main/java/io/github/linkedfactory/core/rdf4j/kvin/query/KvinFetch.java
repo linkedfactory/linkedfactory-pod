@@ -29,6 +29,9 @@ public class KvinFetch extends UnaryTupleOperator implements Fetch {
         if (params.seqNr != null) {
             names.add(params.seqNr.getName());
         }
+        if (params.nanos != null) {
+            names.add(params.nanos.getName());
+        }
         if (params.index != null) {
             names.add(params.index.getName());
         }

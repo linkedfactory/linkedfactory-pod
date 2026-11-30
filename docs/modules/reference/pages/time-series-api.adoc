@@ -59,7 +59,7 @@ The identifiers of the model, its items, and their properties are kept, so new m
 |Inclusive lower timestamp bound in epoch milliseconds. Defaults to `0`.
 
 |`to`
-|Inclusive upper timestamp bound in epoch milliseconds. Defaults to the implementation's maximum time value.
+|Inclusive upper timestamp bound in epoch milliseconds, including all nanoseconds of that millisecond. Defaults to the implementation's maximum time value.
 
 |`limit`
 |Positive per-series retrieval limit. Defaults to `10000`; values above `500000` are rejected.
@@ -96,7 +96,39 @@ LF JSON has this structure:
 }
 ----
 
-Observations can also include sequence numbers.
+A value object has these fields:
+
+[cols="1,1,3",options="header"]
+|===
+|Field |Type |Meaning
+
+|`time`
+|Number
+|Time in epoch milliseconds. Responses always contain an integer.
+
+|`nanos`
+|Integer, `0` to `999999`
+|Nanoseconds within the millisecond of `time`. Optional. Responses contain it only if it is not `0`.
+
+|`seqNr`
+|Integer
+|Sequence number that orders values with the same `time` and `nanos`. Optional, defaults to `0`. Responses contain it only if it is greater than `0`.
+
+|`value`
+|Any JSON value
+|The measured value. Required.
+|===
+
+Values of a series are ordered by `time`, then `nanos`, then `seqNr`.
+
+On insertion, `time` is optional and defaults to the time of the request.
+It may also be a decimal number with up to 6 fractional digits, for example `1541521440000.123456`.
+The fraction is stored as `nanos`, here `123456`; the response contains `"time": 1541521440000, "nanos": 123456`.
+A request is rejected with `INVALID_PAYLOAD` if `time` has more than 6 fractional digits, if it has a fraction and `nanos` is also given, or if `nanos` is out of range.
+
+Clients that parse JSON numbers as doubles, such as JavaScript, cannot hold `time` with a fraction exactly.
+Use the separate `nanos` field with such clients.
+
 See xref:how-to:ingest-measurements.adoc[] for a complete insertion request.
 
 == CSV insertion
@@ -110,8 +142,25 @@ time,<https://example.org/Press/Frame/StrainGauge>@<p:force>
 1541521441000,7.3
 ----
 
+The first column holds the time in epoch milliseconds.
+Columns with the heading `nanos` or `seqNr` hold the nanoseconds within the millisecond and the sequence number of the values in their row:
+
+[source,csv]
+----
+time,nanos,<https://example.org/Press/Frame/StrainGauge>@<p:force>
+1541521440000,250000,7.10096884
+----
+
 Submit it with `Content-Type: text/csv`.
 For CSV insertion, the optional `separator` parameter selects the delimiter; the default is a comma.
+
+CSV responses contain the time of each row as a date and do not contain nanoseconds.
+
+== Line-protocol insertion
+
+The timestamp of a line is in epoch nanoseconds.
+It is stored as `time` in milliseconds and `nanos` within that millisecond.
+A line without a timestamp gets the time of the request.
 
 == Discovery
 

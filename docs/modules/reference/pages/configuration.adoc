@@ -149,6 +149,7 @@ Default: `linkedfactory-valuestore`.
 A LevelDB store needs a local directory: an absolute `file:` URI such as `file:///data/store` is accepted, any other URI fails initialization.
 
 A LevelDB store records the version of its storage format.
+The current version is 3, which stores the nanoseconds of values.
 Pod does not open a store that was created by an earlier version without this record, or that has another format version; it fails with an error that names the store directory.
 Pod does not convert such stores.
 To start with an empty store, set a new `location` or remove the old directory.
@@ -343,7 +344,7 @@ try (var kvin = new KvinIceberg("archive", null, schema ->
 }
 ----
 
-Partition sources may be `itemId`, `contextId`, `propertyId`, `time`, or `seqNr`.
+Partition sources may be `itemId`, `contextId`, `propertyId`, `time`, or `seqNr`, but not `nanos`.
 Avoid identity partitioning high-cardinality IDs.
 `time` is a long, not an Iceberg timestamp: for epoch-millisecond data, `truncate("time", 86_400_000)` creates fixed-width day-sized ranges (including correctly floored negative timestamps), not calendar-aware timestamp transforms.
 Each output file contains only one partition and retains the KVIN sort order and series-start markers.
@@ -445,7 +446,9 @@ A fetch of all properties of an item from a `KvinMemTable` returns them in the o
 Fetches without explicit properties buffer up to 1024 records (or the requested per-series limit, if smaller) to batch reverse property lookups, preserving record order and reusing mappings throughout the query.
 Explicit-property fetches do not read ahead.
 
-The value table declares the sort order `contextId ASC, itemId ASC, propertyId ASC, time DESC, seqNr DESC` in Iceberg metadata.
+The value table declares the sort order `contextId ASC, itemId ASC, propertyId ASC, time DESC, nanos DESC, seqNr DESC` in Iceberg metadata.
+The optional column `nanos` (field ID 14) holds the nanoseconds within the millisecond of `time`, and is null for `0`.
+Pod does not open value tables written without this column.
 Each batch is physically sorted in that order, and new data files record its sort-order ID.
 `IcebergRecordStore.appendSorted(records)` takes records that are already in this order and writes them without buffering, to one data file per partition that rolls at `write.target-file-size-bytes`; it rejects unsorted records and then commits nothing.
 `KvinIceberg.appendSeries(source, series)` appends all values of the given series of another `Kvin` store in this order, fetching one series at a time.

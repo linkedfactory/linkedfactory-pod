@@ -108,6 +108,9 @@ public class ParameterScanner extends AbstractQueryModelVisitor<RDF4JException> 
 		} else if (KVIN.SEQNR.equals(pValue)) {
 			// <> kvin:seqNr ?seqNr
 			createParameters(sp.getSubjectVar()).seqNr = o;
+		} else if (KVIN.NANOS.equals(pValue)) {
+			// <> kvin:nanos ?nanos
+			createParameters(sp.getSubjectVar()).nanos = o;
 		} else if (KVIN.INDEX.equals(pValue)) {
 			// <> kvin:index ?index
 			createParameters(sp.getSubjectVar()).index = o;

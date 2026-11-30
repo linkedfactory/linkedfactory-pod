@@ -140,6 +140,7 @@ public class KvinEvaluationUtil {
 		}
 
 		Integer seqNrValueInt = pv.seqNrValue == null ? null : ((Literal) pv.seqNrValue).intValue();
+		Integer nanosValueInt = pv.nanosValue == null ? null : ((Literal) pv.nanosValue).intValue();
 
 		final Var subjectVar = stmt.getSubjectVar();
 		final boolean addSubjectBinding = !subjectVar.isConstant() && !baseBindings.hasBinding(subjectVar.getName());
@@ -234,6 +235,11 @@ public class KvinEvaluationUtil {
 						continue;
 					}
 
+					// filters any tuple that does not match the requested nanoseconds, if any
+					if (nanosValueInt != null && nanosValueInt.intValue() != tuple.nanos) {
+						continue;
+					}
+
 					// filters any tuple that does not match the requested index, if any
 					if (pv.indexValue != null && (!pv.indexValue.isLiteral() || ((Literal) pv.indexValue).intValue() != index)) {
 						continue;
@@ -275,6 +281,9 @@ public class KvinEvaluationUtil {
 					}
 					if (params.seqNr != null && pv.seqNrValue == null) {
 						newBs.addBinding(params.seqNr.getName(), vf.createLiteral(tuple.seqNr));
+					}
+					if (params.nanos != null && pv.nanosValue == null) {
+						newBs.addBinding(params.nanos.getName(), vf.createLiteral(tuple.nanos));
 					}
 					if (params.index != null && pv.indexValue == null) {
 						newBs.addBinding(params.index.getName(), vf.createLiteral(index));
@@ -434,6 +443,7 @@ public class KvinEvaluationUtil {
 		final Value intervalValue;
 		final Value aggregationFuncValue;
 		final Value seqNrValue;
+		final Value nanosValue;
 		final Value indexValue;
 		final Value timeValue;
 		final Value valueValue;
@@ -446,6 +456,7 @@ public class KvinEvaluationUtil {
 			intervalValue = getVarValue(params.interval, bs);
 			aggregationFuncValue = getVarValue(params.aggregationFunction, bs);
 			seqNrValue = getVarValue(params.seqNr, bs);
+			nanosValue = getVarValue(params.nanos, bs);
 			indexValue = getVarValue(params.index, bs);
 			timeValue = getVarValue(params.time, bs);
 			valueValue = getVarValue(params.value, bs);
@@ -463,12 +474,12 @@ public class KvinEvaluationUtil {
 			if (this == o) return true;
 			if (o == null || getClass() != o.getClass()) return false;
 			ParameterValues that = (ParameterValues) o;
-			return Objects.equals(fromValue, that.fromValue) && Objects.equals(toValue, that.toValue) && Objects.equals(limitValue, that.limitValue) && Objects.equals(intervalValue, that.intervalValue) && Objects.equals(aggregationFuncValue, that.aggregationFuncValue) && Objects.equals(seqNrValue, that.seqNrValue) && Objects.equals(indexValue, that.indexValue) && Objects.equals(timeValue, that.timeValue);
+			return Objects.equals(fromValue, that.fromValue) && Objects.equals(toValue, that.toValue) && Objects.equals(limitValue, that.limitValue) && Objects.equals(intervalValue, that.intervalValue) && Objects.equals(aggregationFuncValue, that.aggregationFuncValue) && Objects.equals(seqNrValue, that.seqNrValue) && Objects.equals(nanosValue, that.nanosValue) && Objects.equals(indexValue, that.indexValue) && Objects.equals(timeValue, that.timeValue);
 		}
 
 		@Override
 		public int hashCode() {
-			return Objects.hash(fromValue, toValue, limitValue, intervalValue, aggregationFuncValue, seqNrValue, indexValue, timeValue);
+			return Objects.hash(fromValue, toValue, limitValue, intervalValue, aggregationFuncValue, seqNrValue, nanosValue, indexValue, timeValue);
 		}
 	}
 }

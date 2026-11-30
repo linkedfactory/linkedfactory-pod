@@ -455,7 +455,7 @@ public class KvinIcebergTest {
 
 	private void assertValueSortOrder(Table table) {
 		SortOrder expected = SortOrder.builderFor(table.schema())
-				.asc("contextId").asc("itemId").asc("propertyId").desc("time").desc("seqNr").build();
+				.asc("contextId").asc("itemId").asc("propertyId").desc("time").desc("nanos").desc("seqNr").build();
 		assertTrue(table.sortOrder().sameOrder(expected));
 		assertTrue(table.sortOrder().orderId() > 0);
 	}

@@ -80,6 +80,9 @@ public class JsonFormatWriter implements AutoCloseable {
 
 		generator.writeStartObject();
 		generator.writeNumberField("time", tuple.time);
+		if (tuple.nanos > 0) {
+			generator.writeNumberField("nanos", tuple.nanos);
+		}
 		if (tuple.seqNr > 0) {
 			generator.writeNumberField("seqNr", tuple.seqNr);
 		}

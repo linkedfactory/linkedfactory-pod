@@ -102,12 +102,14 @@ public class KvinConnection extends NotifyingSailConnectionWrapper {
 
 	private KvinTuple toKvinTuple(IRI item, IRI predicate, Value rdfValue, long currentTime, Resource context) {
 		long time = -1;
+		int nanos = 0;
 		int seqNr = 0;
 		Object value = null;
 		if (rdfValue.isBNode()) {
 			if (rdfValue instanceof HasValue && ((HasValue) rdfValue).getValue() instanceof KvinTuple t) {
 				value = t.value;
 				time = t.time;
+				nanos = t.nanos;
 				seqNr = t.seqNr;
 			} else {
 				List<Statement> stmts = stmtsBySubject.get(rdfValue);
@@ -119,6 +121,8 @@ public class KvinConnection extends NotifyingSailConnectionWrapper {
 							time = ((Literal) stmt.getObject()).longValue();
 						} else if (KVIN.SEQNR.equals(stmt.getPredicate())) {
 							seqNr = ((Literal) stmt.getObject()).intValue();
+						} else if (KVIN.NANOS.equals(stmt.getPredicate())) {
+							nanos = ((Literal) stmt.getObject()).intValue();
 						}
 					}
 				}
@@ -129,7 +133,7 @@ public class KvinConnection extends NotifyingSailConnectionWrapper {
 		}
 		return new KvinTuple(context != null && context.isIRI() ? convertIri((IRI) context).getURI() : Kvin.DEFAULT_CONTEXT, convertIri(item).getURI(),
 				convertIri(predicate).getURI(),
-				time < 0 ? currentTime : time, seqNr, value);
+				time < 0 ? currentTime : time, nanos, seqNr, value);
 	}
 
 	private IReference convertIri(IRI rdfValue) {

@@ -88,6 +88,34 @@ public class ServiceTest {
 	}
 
 	@Test
+	public void nanosTest() {
+		URI item = URIs.createURI("http://example.org/nanos-item");
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, item, valueProperty, START_TIME, 0, 0, 1.0),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, item, valueProperty, START_TIME, 250, 0, 2.0),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, item, valueProperty, START_TIME, 750, 0, 3.0));
+
+		try (RepositoryConnection conn = repository.getConnection()) {
+			String queryStr = """
+					select ?value ?nanos where { service <kvin:> {
+					<%s> <property:value> ?v .
+					?v <kvin:value> ?value ; <kvin:time> %d ; <kvin:nanos> ?nanos } }""".formatted(item, START_TIME);
+			List<BindingSet> results = conn.prepareTupleQuery(QueryLanguage.SPARQL, queryStr, "http://example.org/")
+					.evaluate().stream().toList();
+			// descending by nanoseconds within the millisecond
+			Assert.assertEquals(List.of(750L, 250L, 0L), results.stream().map(bs -> longValue(bs, "nanos")).toList());
+
+			queryStr = """
+					select ?value where { service <kvin:> {
+					<%s> <property:value> ?v .
+					?v <kvin:value> ?value ; <kvin:time> %d ; <kvin:nanos> 250 } }""".formatted(item, START_TIME);
+			results = conn.prepareTupleQuery(QueryLanguage.SPARQL, queryStr, "http://example.org/")
+					.evaluate().stream().toList();
+			Assert.assertEquals(1, results.size());
+			Assert.assertEquals(2.0, doubleValue(results.getFirst(), "value"), 0.001);
+		}
+	}
+
+	@Test
 	public void basicTest() {
 		List<KvinTuple> data = addData(10, 10);
 

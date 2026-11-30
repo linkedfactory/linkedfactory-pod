@@ -40,6 +40,7 @@ class LineProtocolParserTest {
     Assert.assertEquals(URIs.createURI("http://example.org/intProperty"), d1.property)
     // timestamp not given, should be set to current time
     Assert.assertEquals(time, d1.time)
+    Assert.assertEquals(0, d1.nanos)
     Assert.assertEquals(42, d1.value)
 
     // string value with escaped characters
@@ -56,6 +57,7 @@ class LineProtocolParserTest {
     Assert.assertEquals(URIs.createURI("http://example.org/property,type=Double"), d3.property)
     // timestamp given (in nanoseconds)
     Assert.assertEquals(1529592952925259295L / 1000 / 1000, d3.time) // ns -> ms
+    Assert.assertEquals(259295, d3.nanos) // nanoseconds within the millisecond
     Assert.assertEquals(23.0, d3.value)
 
     // boolean value (false) and additional tag b, field d

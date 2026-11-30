@@ -190,7 +190,7 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
       val response = contentType map {
         case "application/json" =>
           val values = getValues(path ++ path.dropRight(1), limit)
-          // { "item" : { "property1" : [ { "time" : 123, "seqNr" : 2, "value" : 1.3 } ], "property2" : [ { "time" : 123, "seqNr" : 5, "value" : 3.2 } ] } }
+          // { "item" : { "property1" : [ { "time" : 123, "nanos" : 500, "seqNr" : 2, "value" : 1.3 } ], "property2" : [ { "time" : 123, "seqNr" : 5, "value" : 3.2 } ] } }
           val streamer = (os: OutputStream) => {
             val writer = new JsonFormatWriter(os, false)
             try {
@@ -209,7 +209,7 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
           OutputStreamResponse(streamer, -1, ("Content-Type", "application/json; charset=utf-8") ::
             ("Content-Disposition", s"""inline; filename=${filename("json")}""") :: responseHeaders, S.responseCookies, 200)
         case "text/csv" =>
-          // { "item" : { "property1" : [ { "time" : 123, "seqNr" : 2, "value" : 1.3 } ], "property2" : [ { "time" : 123, "seqNr" : 5, "value" : 3.2 } ] } }
+          // { "item" : { "property1" : [ { "time" : 123, "nanos" : 500, "seqNr" : 2, "value" : 1.3 } ], "property2" : [ { "time" : 123, "seqNr" : 5, "value" : 3.2 } ] } }
           // TODO find solution to not materialize everything as map
           val valuesMap = getValuesMap(path ++ path.dropRight(1), limit)
           val streamer = (os: OutputStream) => {
@@ -233,9 +233,9 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
             })
 
             val ordering: Ordering[KvinTuple] = (a: KvinTuple, b: KvinTuple) => {
-              // compare first by time and then by seqNr
-              val diffTime = a.time - b.time
-              if (diffTime != 0) diffTime.toInt else a.seqNr - b.seqNr
+              // compare first by time and nanoseconds and then by seqNr
+              val diffTime = KvinTuple.compareTime(a, b)
+              if (diffTime != 0) diffTime else Integer.compare(a.seqNr, b.seqNr)
             }
             var finished = false
             while (!finished) {

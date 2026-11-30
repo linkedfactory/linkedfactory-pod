@@ -82,6 +82,30 @@ public class CsvFormatParserTest {
 	}
 
 	@Test
+	public void shouldParseCsvWithNanos() throws IOException {
+		String csv = "time,nanos,seqNr,<urn:item>@<urn:p>\n1732960000000,123456,2,1.5\n1732960000000,0,0,2.5\n";
+		CsvFormatParser csvParser = new CsvFormatParser(URIs.createURI("urn:base:"), ',',
+				new java.io.ByteArrayInputStream(csv.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+
+		List<KvinTuple> tuples = csvParser.parse().toList();
+
+		assertEquals(2, tuples.size());
+		assertEquals(123456, tuples.get(0).nanos);
+		assertEquals(2, tuples.get(0).seqNr);
+		assertEquals("urn:p", tuples.get(0).property.toString());
+		assertEquals(0, tuples.get(1).nanos);
+	}
+
+	@Test
+	public void shouldRejectInvalidNanosInCsv() throws IOException {
+		String csv = "time,nanos,<urn:item>@<urn:p>\n1732960000000,1000000,1.5\n";
+		CsvFormatParser csvParser = new CsvFormatParser(URIs.createURI("urn:base:"), ',',
+				new java.io.ByteArrayInputStream(csv.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+
+		org.junit.Assert.assertThrows(RuntimeException.class, () -> csvParser.parse().toList());
+	}
+
+	@Test
 	public void shouldGenerateCorrectItemAndPropertyNames() throws IOException {
 		String baseStr = "urn:base:";
 		// header: time, full-item@full-prop, full-item2@full-prop2, propWithoutItem

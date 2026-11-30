@@ -36,6 +36,19 @@ This five-part tuple is called the *KVIN* data model.
 In Pod, the context is the model IRI that a request names in its `model` parameter.
 Pod also stores a sequence number with each value, so that several values with the same timestamp can be kept apart.
 
+== Time with sub-millisecond precision
+
+The time *T* is an integer of epoch milliseconds, which is precise enough for most machines.
+Fast sensors need finer timestamps, so a value can also carry the nanoseconds within its millisecond.
+Time and nanoseconds together order the values of a series; the sequence number only separates values with the same time and nanoseconds.
+
+The nanoseconds are a separate integer and not a fraction of *T*.
+Integers compare exactly, so two values never collapse into one, and range queries have clear bounds.
+A fraction would pass through a double in many JSON clients, JavaScript among them.
+A double holds only about a quarter of a microsecond of precision at current timestamps, so clients would silently change the times they read and write back.
+Values without nanoseconds stay as they were: their nanoseconds are `0`, and existing clients see no new fields.
+xref:reference:time-series-api.adoc[] describes the `nanos` field and the fractional notation that the API accepts.
+
 == One identifier, two stores
 
 The important consequence is that the asset description and the measurements share their identifiers but not their storage.

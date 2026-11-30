@@ -97,6 +97,9 @@ public class KvinHttp implements Kvin {
                         ObjectNode objectNode = mapper.createObjectNode();
                         objectNode.set("value", objectToJson(tuple.value));
                         objectNode.put("time", tuple.time);
+                        if (tuple.nanos > 0) {
+                            objectNode.put("nanos", tuple.nanos);
+                        }
                         objectNode.put("seqNr", tuple.seqNr);
                         objectList.add(objectNode);
                     }

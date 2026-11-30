@@ -405,6 +405,30 @@ public class KvinLevelDbTest extends KvinTestBase {
 	}
 
 	@Test
+	public void testNanos() throws IOException {
+		URI item = itemUri(200);
+		long time = 1732960000000L;
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, item, valueProperty, time, 0, 1, "a"),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, item, valueProperty, time, 999_999, 0, "b"),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, item, valueProperty, time, 500, 0, "c"),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, item, valueProperty, time + 1, 0, 0, "d"),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, item, valueProperty, time - 1, 999_999, 0, "e"));
+
+		for (int i = 0; i < 2; i++) {
+			// descending by time, nanos and seqNr
+			List<KvinTuple> values = store.fetch(item, valueProperty, Kvin.DEFAULT_CONTEXT, 0).toList();
+			assertEquals(List.of("d", "b", "c", "a", "e"), values.stream().map(t -> t.value).toList());
+			assertEquals(List.of(0, 999_999, 500, 0, 999_999), values.stream().map(t -> t.nanos).toList());
+			// all values of a millisecond are within its range
+			assertEquals(3, store.fetch(item, valueProperty, Kvin.DEFAULT_CONTEXT, time, time, 0, 0, null).toList().size());
+			assertTrue(((KvinLevelDb) store).fetchAll().toList().contains(values.get(1)));
+
+			store.close();
+			store = new KvinLevelDb(storeDirectory);
+		}
+	}
+
+	@Test
 	public void testOpenStoreWithOtherFormatVersionFails() throws IOException {
 		store.close();
 		try (DB ids = factory.open(new File(storeDirectory, "ids"), new Options())) {

@@ -56,12 +56,15 @@ object LineProtocolParser extends Loggable {
   }
 
   def mkItemData(property: String, item: String, context: URI, value: String, time: String, currentTime: Long = System.currentTimeMillis): KvinTuple = {
+    // the line protocol timestamp is in nanoseconds, split into milliseconds and nanoseconds within them
+    val nanoTime = if (time == null || time.trim.isEmpty) None else Some(time.trim.toLong)
     new KvinTuple(
       context,
       URIs.createURI(item.trim),
       URIs.createURI(property.trim),
-      // Note: line protocol timestamp defaults to nanosecond precision
-      if (time == null || time.trim.isEmpty) currentTime else time.trim.toLong / 1000 / 1000,
+      nanoTime.map(Math.floorDiv(_, 1000000L)).getOrElse(currentTime),
+      nanoTime.map(t => Math.floorMod(t, 1000000L).toInt).getOrElse(0),
+      0,
       value.trim match {
         case s: String if s.startsWith("\"") && s.endsWith("\"") => s.substring(1, s.length - 1)
         case i: String if i.endsWith("i") => Integer.valueOf(i.substring(0, i.length - 1))

@@ -49,6 +49,7 @@ public class CsvFormatParser {
 	protected char separator;
 	protected URI context = Kvin.DEFAULT_CONTEXT;
 	protected int seqNrColumn = -1;
+	protected int nanosColumn = -1;
 
 	public CsvFormatParser(URI base, char separator, InputStream content) throws IOException {
 		this.base = base;
@@ -64,7 +65,8 @@ public class CsvFormatParser {
 		try {
 			String[] header = csvReader.readNext();
 			if (header != null) {
-				seqNrColumn = findSeqNrColumn(header);
+				seqNrColumn = findColumn(header, "seqNr");
+				nanosColumn = findColumn(header, "nanos");
 				itemProperties = parseHeader(header, 1);
 			} else {
 				itemProperties = null;
@@ -108,10 +110,10 @@ public class CsvFormatParser {
 		return result;
 	}
 
-	int findSeqNrColumn(String[] header) {
+	int findColumn(String[] header, String name) {
 		// first column is time column
 		for (int i = 1; i < header.length; i++) {
-			if (header[i] != null && header[i].trim().equals("seqNr")) {
+			if (header[i] != null && header[i].trim().equals(name)) {
 				return i;
 			}
 		}
@@ -124,8 +126,8 @@ public class CsvFormatParser {
 			itemProperties.add(null);
 		}
 		for (int i = startIndex; i < header.length; i++) {
-			// skip seqNr column
-			if (i == seqNrColumn) {
+			// skip seqNr and nanos columns
+			if (i == seqNrColumn || i == nanosColumn) {
 				itemProperties.add(null);
 				continue;
 			}
@@ -146,6 +148,7 @@ public class CsvFormatParser {
 			String[] line;
 			KvinTuple tuple;
 			long time;
+			int nanos;
 			int seqNr;
 			int column;
 
@@ -166,6 +169,18 @@ public class CsvFormatParser {
 									line = null;
 									throw new CsvValidationException(
 											String.format("Invalid seqNr format %s; expected integer", value));
+								}
+							}
+							if (nanosColumn >= 0) {
+								Integer nanosValue = Ints.tryParse(line[nanosColumn].trim());
+								if (nanosValue != null && nanosValue >= 0 && nanosValue <= KvinTuple.NANOS_MAX_VALUE) {
+									nanos = nanosValue;
+								} else {
+									String value = line[nanosColumn];
+									line = null;
+									throw new CsvValidationException(String.format(
+											"Invalid nanos format %s; expected integer from 0 to %d", value,
+											KvinTuple.NANOS_MAX_VALUE));
 								}
 							}
 						} else {
@@ -200,7 +215,7 @@ public class CsvFormatParser {
 								String valueStr = line[column].trim();
 								Object value = parseValue(valueStr);
 								tuple = new KvinTuple(context, itemProperty.getFirst(),
-										itemProperty.getSecond(), time, seqNr, value);
+										itemProperty.getSecond(), time, nanos, seqNr, value);
 							}
 							column++;
 						}

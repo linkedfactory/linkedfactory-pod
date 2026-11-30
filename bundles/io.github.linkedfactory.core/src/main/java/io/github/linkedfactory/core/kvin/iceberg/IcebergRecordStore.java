@@ -126,13 +126,23 @@ public class IcebergRecordStore implements KvinRecordStore {
 	private static final int CONTEXT_FIELD_ID = 2;
 	private static final int TIME_FIELD_ID = 4;
 
-	private static final Schema SCHEMA = new Schema(Types.NestedField.required(1, "itemId", Types.LongType.get()), Types.NestedField.required(2, "contextId", Types.LongType.get()), Types.NestedField.required(3, "propertyId", Types.LongType.get()), Types.NestedField.required(4, "time", Types.LongType.get()), Types.NestedField.required(5, "seqNr", Types.IntegerType.get()), Types.NestedField.required(6, "first", Types.BooleanType.get()), Types.NestedField.optional(7, "valueInt", Types.IntegerType.get()), Types.NestedField.optional(8, "valueLong", Types.LongType.get()), Types.NestedField.optional(9, "valueFloat", Types.FloatType.get()), Types.NestedField.optional(10, "valueDouble", Types.DoubleType.get()), Types.NestedField.optional(11, "valueString", Types.StringType.get()), Types.NestedField.optional(12, "valueBool", Types.BooleanType.get()), Types.NestedField.optional(13, "valueObject", Types.BinaryType.get()));
+	/*
+	 * The nanoseconds within the millisecond of the time. Rows without nanoseconds have null
+	 * instead of 0, so that the column of a file with only such rows is not read.
+	 */
+	private static final int NANOS_FIELD_ID = 14;
+	// the position of the nanoseconds in the rows of the schema
+	private static final int NANOS = 13;
+	// the position of the last value column in the rows of the schema
+	private static final int LAST_VALUE = 12;
+
+	private static final Schema SCHEMA = new Schema(Types.NestedField.required(1, "itemId", Types.LongType.get()), Types.NestedField.required(2, "contextId", Types.LongType.get()), Types.NestedField.required(3, "propertyId", Types.LongType.get()), Types.NestedField.required(4, "time", Types.LongType.get()), Types.NestedField.required(5, "seqNr", Types.IntegerType.get()), Types.NestedField.required(6, "first", Types.BooleanType.get()), Types.NestedField.optional(7, "valueInt", Types.IntegerType.get()), Types.NestedField.optional(8, "valueLong", Types.LongType.get()), Types.NestedField.optional(9, "valueFloat", Types.FloatType.get()), Types.NestedField.optional(10, "valueDouble", Types.DoubleType.get()), Types.NestedField.optional(11, "valueString", Types.StringType.get()), Types.NestedField.optional(12, "valueBool", Types.BooleanType.get()), Types.NestedField.optional(13, "valueObject", Types.BinaryType.get()), Types.NestedField.optional(NANOS_FIELD_ID, "nanos", Types.IntegerType.get()));
 
 	private static final SortOrder SORT_ORDER = configureSortOrder(SortOrder.builderFor(SCHEMA)).build();
 
-	private static final Comparator<org.apache.iceberg.data.Record> ORDER = Comparator.comparingLong((org.apache.iceberg.data.Record r) -> (Long) r.get(1)).thenComparingLong(r -> (Long) r.get(0)).thenComparingLong(r -> (Long) r.get(2)).thenComparing((a, b) -> Long.compare((Long) b.get(3), (Long) a.get(3))).thenComparing((a, b) -> Integer.compare((Integer) b.get(4), (Integer) a.get(4)));
+	private static final Comparator<org.apache.iceberg.data.Record> ORDER = Comparator.comparingLong((org.apache.iceberg.data.Record r) -> (Long) r.get(1)).thenComparingLong(r -> (Long) r.get(0)).thenComparingLong(r -> (Long) r.get(2)).thenComparing((a, b) -> Long.compare((Long) b.get(3), (Long) a.get(3))).thenComparing((a, b) -> Integer.compare(nanos(b), nanos(a))).thenComparing((a, b) -> Integer.compare((Integer) b.get(4), (Integer) a.get(4)));
 
-	private static final Comparator<KvinRow> ROW_ORDER = Comparator.comparingLong(KvinRow::contextId).thenComparingLong(KvinRow::itemId).thenComparingLong(KvinRow::propertyId).thenComparing((a, b) -> Long.compare(b.time(), a.time())).thenComparing((a, b) -> Integer.compare(b.seqNr(), a.seqNr()));
+	private static final Comparator<KvinRow> ROW_ORDER = Comparator.comparingLong(KvinRow::contextId).thenComparingLong(KvinRow::itemId).thenComparingLong(KvinRow::propertyId).thenComparing((a, b) -> Long.compare(b.time(), a.time())).thenComparing((a, b) -> Integer.compare(b.nanos(), a.nanos())).thenComparing((a, b) -> Integer.compare(b.seqNr(), a.seqNr()));
 
 	private final ArchiveLocation root;
 	// footers, page indexes, decoded pages and file handles of fetches
@@ -266,7 +276,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 	}
 
 	private static <T extends SortOrderBuilder<T>> T configureSortOrder(T builder) {
-		return builder.asc("contextId").asc("itemId").asc("propertyId").desc("time").desc("seqNr");
+		return builder.asc("contextId").asc("itemId").asc("propertyId").desc("time").desc("nanos").desc("seqNr");
 	}
 
 	boolean hasSnapshot() {
@@ -390,6 +400,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 		row.set(3, record.time());
 		row.set(4, record.seqNr());
 		row.set(5, false);
+		row.set(NANOS, record.nanos() == 0 ? null : record.nanos());
 		setValue(row, record.value());
 		return row;
 	}
@@ -916,14 +927,14 @@ public class IcebergRecordStore implements KvinRecordStore {
 		}
 		// Numeric URI keys adapt the shared aggregation engine without resolving URI IDs.
 		IExtendedIterator<KvinTuple> tuples = rows.mapWith(row -> new KvinTuple(key(row.contextId()),
-				key(row.itemId()), key(row.propertyId()), row.time(), row.seqNr(), row.value()));
+				key(row.itemId()), key(row.propertyId()), row.time(), row.nanos(), row.seqNr(), row.value()));
 		return new AggregatingIterator<>(tuples, interval, op.trim().toLowerCase(java.util.Locale.ROOT), limit) {
 			@Override
 			protected KvinTuple createElement(URI item, URI property, URI context, long time, int seqNr, Object value) {
 				return new KvinTuple(context, item, property, time, seqNr, value);
 			}
 		}.mapWith(tuple -> new KvinRecord(number(tuple.context), number(tuple.item), number(tuple.property),
-				tuple.time, tuple.seqNr, tuple.value));
+				tuple.time, tuple.nanos, tuple.seqNr, tuple.value));
 	}
 
 	private static URI key(long id) {
@@ -957,7 +968,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 		if (end != null) {
 			time = Math.min(time, end);
 		}
-		return new KvinRow(contextId, item, property, time, Integer.MAX_VALUE, null);
+		return new KvinRow(contextId, item, property, time, Integer.MAX_VALUE, Integer.MAX_VALUE, null);
 	}
 
 	private static long bound(Map<Integer, ByteBuffer> bounds, int fieldId, long fallback) {
@@ -1117,6 +1128,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 						long itemId = row.itemId();
 						long propertyId = row.propertyId();
 						long time = row.time();
+						int nanos = row.nanos();
 						int seqNr = row.seqNr();
 
 						if (!itemIds.contains(itemId) || row.contextId() != contextId || (!properties.isEmpty() && !propertyIds.contains(propertyId)) || (begin != null && time < begin) || (end != null && time > end)) {
@@ -1154,7 +1166,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 							value = Records.decodeRecord(bytes.duplicate());
 						}
 
-						next = new KvinRecord(contextId, itemId, propertyId, time, seqNr, value);
+						next = new KvinRecord(contextId, itemId, propertyId, time, nanos, seqNr, value);
 						if (limit > 0 && requestedSeries > 0 && completedSeries == requestedSeries) {
 							close();
 						}
@@ -1459,6 +1471,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 		record.set(3, row.time());
 		record.set(4, row.seqNr());
 		record.set(5, false);
+		record.set(NANOS, row.nanos() == 0 ? null : row.nanos());
 
 		setValue(record, row.value());
 
@@ -1468,7 +1481,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 	private static KvinRow toKvinRow(org.apache.iceberg.data.Record record) {
 		Object value = null;
 
-		for (int i = 6; i < SCHEMA.columns().size(); i++) {
+		for (int i = 6; i <= LAST_VALUE; i++) {
 			value = record.get(i);
 
 			if (value != null) {
@@ -1476,7 +1489,15 @@ public class IcebergRecordStore implements KvinRecordStore {
 			}
 		}
 
-		return new KvinRow((Long) record.get(1), (Long) record.get(0), (Long) record.get(2), (Long) record.get(3), (Integer) record.get(4), value);
+		return new KvinRow((Long) record.get(1), (Long) record.get(0), (Long) record.get(2), (Long) record.get(3), nanos(record), (Integer) record.get(4), value);
+	}
+
+	/**
+	 * The nanoseconds of a row, which are null for 0.
+	 */
+	private static int nanos(org.apache.iceberg.data.Record record) {
+		Object nanos = record.get(NANOS);
+		return nanos == null ? 0 : (Integer) nanos;
 	}
 
 	private static final class RowCursor implements AutoCloseable {

@@ -90,6 +90,21 @@ public class IcebergRecordStoreTest {
 	}
 
 	@Test
+	public void ordersAndKeepsNanosAcrossFiles() throws Exception {
+		store.put(new KvinRecord(3, 7, 9, 1000, 0, 1, "a"), new KvinRecord(3, 7, 9, 1000, 500, 0, "c"));
+		store.put(new KvinRecord(3, 7, 9, 1000, 999_999, 0, "b"), new KvinRecord(3, 7, 9, 999, 1, 0, "d"));
+		for (int i = 0; i < 2; i++) {
+			try (var rows = store.fetch(7, 9L, 3L, 0)) {
+				List<KvinRecord> actual = rows.toList();
+				assertEquals(List.of("b", "c", "a", "d"), actual.stream().map(KvinRecord::value).toList());
+				assertEquals(List.of(999_999, 500, 0, 1), actual.stream().map(KvinRecord::nanos).toList());
+			}
+			store.close();
+			store = new IcebergRecordStore(directory.toString());
+		}
+	}
+
+	@Test
 	public void wildcardPropertiesLimitsAggregationAndDeletesUseNumericKeys() {
 		store.put(new KvinRecord(0, 1, 2, 29, 0, 4),
 				new KvinRecord(0, 1, 2, 21, 0, 2),

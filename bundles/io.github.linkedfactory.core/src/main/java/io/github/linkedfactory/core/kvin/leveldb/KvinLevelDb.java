@@ -77,8 +77,8 @@ import static org.iq80.leveldb.impl.Iq80DBFactory.factory;
  * <p>
  * The keys of the values database start with the context ID, followed by the IDs of
  * item and property, so that all values of a context are stored next to each other.
- * The layout is identified by {@link #FORMAT_VERSION}. A store without this marker or with
- * another version cannot be opened.
+ * They continue with the time, the nanoseconds, and the sequence number. The layout is identified
+ * by {@link #FORMAT_VERSION}. A store without this marker or with another version cannot be opened.
  * <p>
  * The URI-ID mappings are kept in the ids database of the store, together with the format
  * version, or in an external {@link IdStore}; the format version is then kept in the file
@@ -87,9 +87,9 @@ import static org.iq80.leveldb.impl.Iq80DBFactory.factory;
 public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 	/**
 	 * The version of the storage format: keys of the values database start with
-	 * context, item, and property IDs.
+	 * context, item, and property IDs, followed by time, nanoseconds, and sequence number.
 	 */
-	public static final int FORMAT_VERSION = 2;
+	public static final int FORMAT_VERSION = 3;
 
 	/**
 	 * The key of the format version in the ids database. The prefix 0 is not used by any {@link EntryType}.
@@ -902,8 +902,9 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 
 					if (item != null && property != null && context != null) {
 						long time = readVarint(keyBb);
+						int nanos = (int) readVarint(keyBb);
 						int seq = keyBb.hasRemaining() ? (int) readVarint(keyBb) : 0;
-						next = new KvinTuple(context, item, property, time, seq, decode(entry.getValue()));
+						next = new KvinTuple(context, item, property, time, nanos, seq, decode(entry.getValue()));
 					}
 				}
 				return next;
@@ -940,10 +941,11 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 
 	private byte[] valueKey(byte[] prefix, KvinTuple entry) {
 		byte[] key = new byte[prefix.length + Varint.calcLengthUnsigned(entry.time) +
-				Varint.calcLengthUnsigned(entry.seqNr)];
+				Varint.calcLengthUnsigned(entry.nanos) + Varint.calcLengthUnsigned(entry.seqNr)];
 		ByteBuffer bb = ByteBuffer.wrap(key).order(BYTE_ORDER);
 		bb.put(prefix);
 		writeVarint(bb, entry.time);
+		writeVarint(bb, entry.nanos);
 		writeVarint(bb, entry.seqNr);
 		return key;
 	}
@@ -1263,6 +1265,7 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 				if (startsWith(key, id)) {
 					ByteBuffer bb = ByteBuffer.wrap(key, id.length, key.length - id.length).order(BYTE_ORDER);
 					long time = readVarint(bb);
+					int nanos = (int) readVarint(bb);
 					int seq = bb.hasRemaining() ? (int) readVarint(bb) : 0;
 					if (time <= end && time >= begin && (limit == 0 || count < limit)) {
 						count += 1;
@@ -1279,7 +1282,7 @@ public class KvinLevelDb extends KvinLevelDbBase implements Kvin {
 							return new KvinTuple(currentContext, item, currentProperty, intervalStart,
 									intervalSeq, decode(entry.getValue()));
 						} else {
-							return new KvinTuple(currentContext, item, currentProperty, time, seq,
+							return new KvinTuple(currentContext, item, currentProperty, time, nanos, seq,
 									decode(entry.getValue()));
 						}
 					}

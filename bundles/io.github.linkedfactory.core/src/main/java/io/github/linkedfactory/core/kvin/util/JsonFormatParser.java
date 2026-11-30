@@ -19,6 +19,8 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.*;
 
 public class JsonFormatParser {
@@ -186,7 +188,8 @@ public class JsonFormatParser {
 	protected KvinTuple parseValueTuple(URI currentItem, URI currentProperty, long currentTime, Deque<Map<String, String>> activeContexts) throws IOException {
 		Object value = null;
 		Object seqNr = null;
-		Number time = null;
+		long[] time = null;
+		Integer nanos = null;
 		boolean foundValue = false;
 
 		JsonToken token;
@@ -207,8 +210,9 @@ public class JsonFormatParser {
 			} else if ("seqNr".equals(fieldName)) {
 				seqNr = parseJsonValue(valueToken, activeContexts);
 			} else if ("time".equals(fieldName)) {
-				Object parsedTime = parseJsonValue(valueToken, activeContexts);
-				time = parsedTime != null ? (Number) parsedTime : null;
+				time = parseTime(valueToken, currentItem, currentProperty);
+			} else if ("nanos".equals(fieldName)) {
+				nanos = parseNanos(valueToken, currentItem, currentProperty);
 			} else {
 				parseJsonValue(valueToken, activeContexts);
 			}
@@ -221,7 +225,64 @@ public class JsonFormatParser {
 			throw new IOException(String.format("Invalid null value for item %s and property %s", currentItem, currentProperty));
 		}
 
-		return new KvinTuple(context, currentItem, currentProperty, time != null ? time.longValue() : currentTime, seqNr != null ? ((Number) seqNr).intValue() : 0, value);
+		int tupleNanos = time != null ? (int) time[1] : 0;
+		if (nanos != null) {
+			if (tupleNanos != 0) {
+				throw new IOException(String.format("Both a fractional 'time' and 'nanos' given for item %s and property %s", currentItem, currentProperty));
+			}
+			tupleNanos = nanos;
+		}
+		return new KvinTuple(context, currentItem, currentProperty, time != null ? time[0] : currentTime, tupleNanos, seqNr != null ? ((Number) seqNr).intValue() : 0, value);
+	}
+
+	/**
+	 * Parses the time of a value: an integer of milliseconds, or a decimal number of milliseconds
+	 * with at most 6 fractional digits for the nanoseconds.
+	 *
+	 * @return the milliseconds and the nanoseconds, or null for a null time
+	 */
+	protected long[] parseTime(JsonToken token, URI currentItem, URI currentProperty) throws IOException {
+		return switch (token) {
+			case VALUE_NULL -> null;
+			case VALUE_NUMBER_INT -> new long[]{parser.getLongValue(), 0};
+			case VALUE_NUMBER_FLOAT -> {
+				try {
+					// the decimal value is exact, unlike a double
+					yield splitMillis(parser.getDecimalValue());
+				} catch (ArithmeticException e) {
+					throw new IOException(String.format("Invalid 'time' %s for item %s and property %s: at most 6 fractional digits are supported", parser.getText(), currentItem, currentProperty));
+				}
+			}
+			default -> throw new IOException(String.format("Invalid 'time' for item %s and property %s: expected a number, got %s", currentItem, currentProperty, token));
+		};
+	}
+
+	/**
+	 * Parses the nanoseconds within the millisecond of a value, an integer from 0 to 999999.
+	 */
+	protected Integer parseNanos(JsonToken token, URI currentItem, URI currentProperty) throws IOException {
+		if (token == JsonToken.VALUE_NULL) {
+			return null;
+		}
+		if (token != JsonToken.VALUE_NUMBER_INT || parser.getNumberType() != JsonParser.NumberType.INT
+				|| parser.getIntValue() < 0 || parser.getIntValue() > KvinTuple.NANOS_MAX_VALUE) {
+			throw new IOException(String.format("Invalid 'nanos' %s for item %s and property %s: expected an integer from 0 to %d", parser.getText(), currentItem, currentProperty, KvinTuple.NANOS_MAX_VALUE));
+		}
+		return parser.getIntValue();
+	}
+
+	/**
+	 * Splits milliseconds with a fraction into whole milliseconds, rounded down, and the
+	 * nanoseconds within that millisecond.
+	 *
+	 * @throws ArithmeticException if the fraction has more than 6 digits, which is less than a
+	 *                             nanosecond, or the milliseconds exceed a long
+	 */
+	public static long[] splitMillis(BigDecimal millis) {
+		BigDecimal scaled = millis.setScale(6, RoundingMode.UNNECESSARY);
+		BigDecimal whole = scaled.setScale(0, RoundingMode.FLOOR);
+		long nanos = scaled.subtract(whole).movePointRight(6).longValueExact();
+		return new long[]{whole.longValueExact(), nanos};
 	}
 
 	protected Object parseJsonValue(JsonToken token, Deque<Map<String, String>> activeContexts) throws IOException {

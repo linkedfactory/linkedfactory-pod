@@ -18,6 +18,7 @@ public interface KVIN {
 	IRI VALUE_JSON = SimpleValueFactory.getInstance().createIRI(KVIN + "valueJson");
 	IRI TIME = SimpleValueFactory.getInstance().createIRI(KVIN + "time");
 	IRI SEQNR = SimpleValueFactory.getInstance().createIRI(KVIN + "seqNr");
+	IRI NANOS = SimpleValueFactory.getInstance().createIRI(KVIN + "nanos");
 
 	IRI INDEX = SimpleValueFactory.getInstance().createIRI(KVIN + "index");
 

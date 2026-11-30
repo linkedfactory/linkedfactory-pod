@@ -94,6 +94,10 @@ public class KvinEvaluationStrategy extends DefaultEvaluationStrategy {
                     Var seqNrVar = stmt.getObjectVar();
                     Value seqNrValue = vf.createLiteral(tuple.seqNr);
                     return compareAndBind(bs, seqNrVar, seqNrValue);
+                } else if (KVIN.NANOS.equals(predValue)) {
+                    Var nanosVar = stmt.getObjectVar();
+                    Value nanosValue = vf.createLiteral(tuple.nanos);
+                    return compareAndBind(bs, nanosVar, nanosValue);
                 }
             }
         } else if (data instanceof Record) {
@@ -244,12 +248,12 @@ public class KvinEvaluationStrategy extends DefaultEvaluationStrategy {
             final List<Integer> compareSigns = new ArrayList<>();
             if ((params.value == null || !joinAttributesSet.contains(params.value.getName())
                     && params.valueJson == null || !joinAttributesSet.contains(params.valueJson.getName()))) {
-                Var[] sortParams = new Var[]{params.index, params.time, params.seqNr};
+                Var[] sortParams = new Var[]{params.index, params.time, params.nanos, params.seqNr};
                 for (int i = 0; i < sortParams.length; i++) {
                     var v = sortParams[i];
                     if (v != null && joinAttributesSet.contains(v.getName())) {
                         compareParams.add(v.getName());
-                        // index is ascending, time and seqNr are descending
+                        // index is ascending, time, nanos, and seqNr are descending
                         compareSigns.add(i == 0 ? 1 : -1);
                     }
                 }

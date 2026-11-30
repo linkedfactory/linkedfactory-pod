@@ -63,6 +63,37 @@ public class TableFileTest {
 	}
 
 	@Test
+	public void shouldOrderAndKeepNanosAfterReopening() throws IOException {
+		try (TableFile tableFile = new TableFile(tablePath)) {
+			// records with and without nanoseconds, with shared and new IDs
+			tableFile.put(
+					new KvinRecord(2L, 1L, 3L, 1000L, 0, 1, "a".getBytes(StandardCharsets.UTF_8)),
+					new KvinRecord(2L, 1L, 3L, 1000L, 999_999, 0, "b".getBytes(StandardCharsets.UTF_8)),
+					new KvinRecord(2L, 1L, 3L, 1000L, 500, 0, "c".getBytes(StandardCharsets.UTF_8)),
+					new KvinRecord(2L, 1L, 4L, 1000L, 7, 0, "d".getBytes(StandardCharsets.UTF_8)),
+					new KvinRecord(2L, 5L, 3L, 999L, 1, 0, "e".getBytes(StandardCharsets.UTF_8)),
+					new KvinRecord(2L, 1L, 3L, 1001L, 0, 0, "f".getBytes(StandardCharsets.UTF_8))
+			);
+			assertNanos(tableFile);
+		}
+
+		try (TableFile reopened = new TableFile(tablePath)) {
+			assertNanos(reopened);
+			assertEquals(List.of(7), reopened.fetch(1L, 4L, 2L, 10L).toList().stream().map(KvinRecord::nanos).toList());
+			assertEquals(List.of(1), reopened.fetch(5L, 3L, 2L, 10L).toList().stream().map(KvinRecord::nanos).toList());
+		}
+	}
+
+	private static void assertNanos(TableFile tableFile) {
+		List<KvinRecord> records = tableFile.fetch(1L, 3L, 2L, 10L).toList();
+		// descending by time, nanos and seqNr
+		assertEquals(List.of("f", "b", "c", "a"), records.stream()
+				.map(r -> new String((byte[]) r.value(), StandardCharsets.UTF_8)).toList());
+		assertEquals(List.of(0, 999_999, 500, 0), records.stream().map(KvinRecord::nanos).toList());
+		assertEquals(1, records.get(3).seqNr());
+	}
+
+	@Test
 	public void shouldReadExistingFile() throws IOException {
 		try (TableFile tableFile = new TableFile(tablePath)) {
 			tableFile.put(

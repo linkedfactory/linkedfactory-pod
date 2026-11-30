@@ -83,6 +83,15 @@ class StreamDataActor extends CometActor with KvinListener {
 
   private def propertyInfos(item: URI) = items.getOrElseUpdate(item, mutable.Map.empty[URI, PropertyInfo])
 
+  /**
+   * The JSON object of a value, with the nanoseconds only if there are any.
+   */
+  private def valueJson(e: KvinTuple): JObject = {
+    val nanos = if (e.nanos != 0) List(JField("nanos", JInt(e.nanos))) else Nil
+    JObject(JField("time", JInt(e.time)) :: nanos ::: List(JField("seqNr", Extraction.decompose(e.seqNr)),
+      JField("value", Extraction.decompose(e.value))))
+  }
+
   private def propertyInfo(property: URI, propertyInfos: mutable.Map[URI, PropertyInfo]) = propertyInfos.getOrElseUpdate(property, new PropertyInfo)
 
   override def render: RenderOut = {
@@ -98,7 +107,7 @@ class StreamDataActor extends CometActor with KvinListener {
           val field = JField(property.toString, JArray(
             values.map { e =>
               timestamp = timestamp.max(e.time)
-              ("time", e.time) ~ ("seqNr", Extraction.decompose(e.seqNr)) ~ ("value", Extraction.decompose(e.value))
+              valueJson(e)
             }.toList))
           // update time stamp for last query
           pInfo.lastTimestamp = timestamp + 1
@@ -182,7 +191,7 @@ class StreamDataActor extends CometActor with KvinListener {
               val propData = Data.kvin.map(_.fetch(item, property, context, KvinTuple.TIME_MAX_VALUE, timestamp, 100, 0L, null)
                 .iterator.asScala.map { e =>
                 timestamp = timestamp.max(e.time)
-                ("time", e.time) ~ ("seqNr", Extraction.decompose(e.seqNr)) ~ ("value", Extraction.decompose(e.value))
+                valueJson(e)
               }.toList)
               propData.map { data  =>
                 propInfo.lastTimestamp = timestamp + 1

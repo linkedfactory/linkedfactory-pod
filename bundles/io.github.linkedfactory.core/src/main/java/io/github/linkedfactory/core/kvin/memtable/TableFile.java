@@ -1,5 +1,6 @@
 package io.github.linkedfactory.core.kvin.memtable;
 
+import io.github.linkedfactory.core.kvin.KvinTuple;
 import io.github.linkedfactory.core.kvin.records.KvinRecord;
 import io.github.linkedfactory.core.kvin.records.KvinRecordStore;
 import io.github.linkedfactory.core.kvin.util.Varint;
@@ -25,7 +26,9 @@ import java.util.zip.CRC32C;
  * <p>
  * Each entry starts with the length of its payload, followed by the payload. The payload starts
  * with a kind field. The kinds 0 to 3 are value records, where the kind is the number of leading
- * IDs shared with the previous value record. The kinds 4 to 6 are tombstones of deletes. When an
+ * IDs shared with the previous value record. The kinds 4 to 6 are tombstones of deletes. A value
+ * record continues with the IDs that are not shared, the time, the nanoseconds, the sequence
+ * number, and the value. When an
  * existing file is opened, the entries are replayed in order, so a tombstone removes only the
  * records written before it.
  * <p>
@@ -139,6 +142,7 @@ public class TableFile implements KvinRecordStore {
 
 		int itemLength = compressedIdsLength(record.itemId(), record.contextId(), record.propertyId());
 		int keyLength = Varint.calcLengthUnsigned(record.time())
+				+ Varint.calcLengthUnsigned(record.nanos())
 				+ Varint.calcLengthUnsigned(record.seqNr());
 		int valueLength = ((byte[]) record.value()).length;
 
@@ -147,8 +151,9 @@ public class TableFile implements KvinRecordStore {
 		int recordStart = buffer.position();
 		Varint.writeUnsigned(buffer, itemLength + keyLength + valueLength);
 		writeCompressedIds(record.itemId(), record.contextId(), record.propertyId());
-		// write key (time, seqNr) directly, no temporary buffer
+		// write key (time, nanos, seqNr) directly, no temporary buffer
 		Varint.writeUnsigned(buffer, record.time());
+		Varint.writeUnsigned(buffer, record.nanos());
 		Varint.writeUnsigned(buffer, record.seqNr());
 		buffer.put((byte[]) record.value());
 
@@ -282,9 +287,10 @@ public class TableFile implements KvinRecordStore {
 				if (interval > 0 && time > nextTimeThreshold) {
 					continue;
 				}
+				int nanos = readNanos(recordStart);
 				int seqNr = readSeqNr(recordStart);
 				byte[] value = readValue(recordStart);
-				result.add(new KvinRecord(ctx, itemId, itemData.propertyId, time, seqNr, value));
+				result.add(new KvinRecord(ctx, itemId, itemData.propertyId, time, nanos, seqNr, value));
 				if (interval > 0) {
 					nextTimeThreshold = time - interval;
 				}
@@ -576,7 +582,7 @@ public class TableFile implements KvinRecordStore {
 		}
 	}
 
-	// ---- primitive-offset sort (descending time, then descending seqNr) ----
+	// ---- primitive-offset sort (descending time, then descending nanos and seqNr) ----
 
 	void sortOffsets(OffsetList list) {
 		quicksort(list.a, 0, list.size - 1);
@@ -612,6 +618,11 @@ public class TableFile implements KvinRecordStore {
 		long timeB = readTime(b);
 		if (timeA != timeB) {
 			return Long.compare(timeB, timeA);
+		}
+		int nanosA = readNanos(a);
+		int nanosB = readNanos(b);
+		if (nanosA != nanosB) {
+			return Integer.compare(nanosB, nanosA);
 		}
 		return Integer.compare(readSeqNr(b), readSeqNr(a));
 	}
@@ -705,14 +716,26 @@ public class TableFile implements KvinRecordStore {
 		return Varint.readUnsigned(buffer, keyStart(recordStart));
 	}
 
-	int readSeqNr(int recordStart) {
+	int readNanos(int recordStart) {
 		int ks = keyStart(recordStart);
 		return (int) Varint.readUnsigned(buffer, ks + Varint.firstToLength(buffer.get(ks)));
 	}
 
-	byte[] readValue(int recordStart) {
+	/**
+	 * The position of the sequence number, after the time and the nanoseconds.
+	 */
+	private int seqNrStart(int recordStart) {
 		int ks = keyStart(recordStart);
-		int seqPos = ks + Varint.firstToLength(buffer.get(ks));
+		int p = ks + Varint.firstToLength(buffer.get(ks));
+		return p + Varint.firstToLength(buffer.get(p));
+	}
+
+	int readSeqNr(int recordStart) {
+		return (int) Varint.readUnsigned(buffer, seqNrStart(recordStart));
+	}
+
+	byte[] readValue(int recordStart) {
+		int seqPos = seqNrStart(recordStart);
 		int valueStart = seqPos + Varint.firstToLength(buffer.get(seqPos));
 		int valueLength = payloadEnd(recordStart) - valueStart;
 		byte[] value = new byte[valueLength];
@@ -812,6 +835,9 @@ public class TableFile implements KvinRecordStore {
 					long propertyId = sharedPrefix < 3 ? Varint.readUnsigned(bb) : propertyIdState;
 					// validate that the key can be parsed
 					Varint.readUnsigned(bb);
+					if (Varint.readUnsigned(bb) > KvinTuple.NANOS_MAX_VALUE) {
+						break;
+					}
 					Varint.readUnsigned(bb);
 					if (bb.position() > payloadEnd) {
 						break;

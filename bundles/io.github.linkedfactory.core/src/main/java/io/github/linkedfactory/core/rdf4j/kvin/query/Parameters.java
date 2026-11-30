@@ -11,6 +11,7 @@ public class Parameters implements Cloneable {
     public Var aggregationFunction;
     public Var time;
     public Var seqNr;
+    public Var nanos;
     public Var index;
 	public Var value;
 	public Var valueJson;
@@ -24,6 +25,7 @@ public class Parameters implements Cloneable {
         result.aggregationFunction = valueOrDefault(params.aggregationFunction, defaultParams.aggregationFunction);
         result.time = valueOrDefault(params.time, defaultParams.time);
         result.seqNr = valueOrDefault(params.seqNr, defaultParams.seqNr);
+        result.nanos = valueOrDefault(params.nanos, defaultParams.nanos);
         result.index = valueOrDefault(params.index, defaultParams.index);
 		result.value = valueOrDefault(params.value, defaultParams.value);
 		result.valueJson = valueOrDefault(params.valueJson, defaultParams.valueJson);

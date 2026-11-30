@@ -82,6 +82,23 @@ public class KvinTieredMemTableTest {
 	}
 
 	@Test
+	public void mergesNanosOfArchivedAndHotValues() {
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 1, 0, 0, 1.0),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 1, 600, 0, 2.0));
+		store.runArchival();
+		assertEquals(List.of(600, 0), store.archiveStore.fetch(ITEM, PROPERTY, Kvin.DEFAULT_CONTEXT, 0).toList()
+				.stream().map(t -> t.nanos).toList());
+
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 1, 300, 0, 3.0),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 1, 999_999, 0, 4.0),
+				// replaces the archived value with the same time, nanoseconds and sequence number
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 1, 600, 0, 5.0));
+		List<KvinTuple> tuples = store.fetch(ITEM, PROPERTY, Kvin.DEFAULT_CONTEXT, 0).toList();
+		assertEquals(List.of(999_999, 600, 300, 0), tuples.stream().map(t -> t.nanos).toList());
+		assertEquals(List.of(4.0, 5.0, 3.0, 1.0), tuples.stream().map(t -> t.value).toList());
+	}
+
+	@Test
 	public void readsAndDeletesHotValues() {
 		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 1, 1.0),
 				new KvinTuple(Kvin.DEFAULT_CONTEXT, CHILD, PROPERTY, 1, 2.0));

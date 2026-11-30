@@ -452,6 +452,7 @@ public class KvinMemTable implements Kvin {
 						items.get(tuple.item),
 						properties.get(tuple.property),
 						tuple.time,
+						tuple.nanos,
 						tuple.seqNr,
 						encodeObject(tuple.value)
 					);
@@ -729,7 +730,7 @@ public class KvinMemTable implements Kvin {
 			public KvinTuple next() {
 				KvinRecord r = records.next();
 				return new KvinTuple(uri(r.contextId(), IdKind.CONTEXT), uri(r.itemId(), IdKind.ITEM),
-						uri(r.propertyId(), IdKind.PROPERTY), r.time(), r.seqNr(), decodeValue(r.value()));
+						uri(r.propertyId(), IdKind.PROPERTY), r.time(), r.nanos(), r.seqNr(), decodeValue(r.value()));
 			}
 
 			@Override
@@ -815,7 +816,7 @@ public class KvinMemTable implements Kvin {
 					throw new NoSuchElementException();
 				}
 				KvinRecord r = records.next();
-				return new KvinTuple(currentContext, item, currentProperty, r.time(), r.seqNr(), decodeValue(r.value()));
+				return new KvinTuple(currentContext, item, currentProperty, r.time(), r.nanos(), r.seqNr(), decodeValue(r.value()));
 			}
 		};
 	}

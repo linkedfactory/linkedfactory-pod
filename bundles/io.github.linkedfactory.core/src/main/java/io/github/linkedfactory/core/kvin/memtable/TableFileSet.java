@@ -267,7 +267,7 @@ public class TableFileSet implements KvinRecordStore {
 				heads.add(new Head(head.rest.next(), head.fileIndex, head.rest));
 			}
 			KvinRecord r = head.record;
-			if (last != null && last.time() == r.time() && last.seqNr() == r.seqNr()) {
+			if (last != null && last.time() == r.time() && last.nanos() == r.nanos() && last.seqNr() == r.seqNr()) {
 				// shadowed by the same key in a newer file
 				continue;
 			}

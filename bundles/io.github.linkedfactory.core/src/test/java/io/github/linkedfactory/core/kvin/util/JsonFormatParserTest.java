@@ -110,6 +110,77 @@ public class JsonFormatParserTest {
 		}
 	}
 
+	@Test
+	public void shouldParseNanos() throws Exception {
+		String json = "{ \"item\": { \"prop\": [ { \"time\": 1732960000000, \"nanos\": 123456, \"value\": 1 } ] } }";
+
+		KvinTuple tuple = parse(json).getFirst();
+
+		assertEquals(1732960000000L, tuple.time);
+		assertEquals(123456, tuple.nanos);
+	}
+
+	@Test
+	public void shouldParseFractionalTimeExactly() throws Exception {
+		// a double would round this time to 1732960000000.1235
+		String json = "{ \"item\": { \"prop\": [ "
+				+ "{ \"time\": 1732960000000.123456, \"value\": 1 }, "
+				+ "{ \"time\": 1732960000000.5, \"value\": 2 }, "
+				+ "{ \"time\": 1732960000000.000001, \"value\": 3 }, "
+				+ "{ \"time\": 1732960000000.0, \"nanos\": 7, \"value\": 4 } ] } }";
+
+		List<KvinTuple> tuples = parse(json);
+
+		assertEquals(List.of(1732960000000L, 1732960000000L, 1732960000000L, 1732960000000L),
+				tuples.stream().map(t -> t.time).toList());
+		assertEquals(List.of(123456, 500000, 1, 7), tuples.stream().map(t -> t.nanos).toList());
+	}
+
+	@Test
+	public void shouldSplitNegativeMillisDownwards() {
+		long[] split = JsonFormatParser.splitMillis(new java.math.BigDecimal("-1.5"));
+
+		assertEquals(-2L, split[0]);
+		assertEquals(500000L, split[1]);
+	}
+
+	@Test
+	public void shouldRejectInvalidNanos() {
+		for (String time : List.of(
+				// finer than a nanosecond
+				"\"time\": 1732960000000.1234567",
+				// both a fraction and nanoseconds
+				"\"time\": 1732960000000.5, \"nanos\": 1",
+				"\"nanos\": 1000000",
+				"\"nanos\": -1",
+				"\"nanos\": 1.5",
+				"\"nanos\": \"1\"")) {
+			String json = "{ \"item\": { \"prop\": [ { " + time + ", \"value\": 1 } ] } }";
+			try {
+				parse(json);
+				fail("Expected RuntimeException for " + time);
+			} catch (Exception e) {
+				assertTrue(e.getCause() instanceof IOException);
+			}
+		}
+	}
+
+	@Test
+	public void shouldWriteNanosOnlyIfSet() throws Exception {
+		KvinTuple withNanos = new KvinTuple(Kvin.DEFAULT_CONTEXT, URIs.createURI("http://example.org/item"),
+				URIs.createURI("http://example.org/p"), 1732960000000L, 123456, 0, 1);
+		KvinTuple withoutNanos = new KvinTuple(Kvin.DEFAULT_CONTEXT, URIs.createURI("http://example.org/item"),
+				URIs.createURI("http://example.org/p"), 1732959999999L, 0, 0, 2);
+
+		String json = JsonFormatWriter.toJsonString(net.enilink.commons.iterator.WrappedIterator.create(
+				List.of(withNanos, withoutNanos).iterator()));
+
+		JsonNode values = mapper.readTree(json).get("http://example.org/item").get("http://example.org/p");
+		assertEquals(123456, values.get(0).get("nanos").intValue());
+		assertTrue(values.get(1).get("nanos") == null);
+		assertEquals(List.of(withNanos, withoutNanos), parse(json));
+	}
+
 	private List<KvinTuple> parse(JsonNode node) throws Exception {
 		return parse(node, System.currentTimeMillis());
 	}

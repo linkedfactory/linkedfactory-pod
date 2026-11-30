@@ -2,11 +2,20 @@ package io.github.linkedfactory.core.kvin.records;
 
 /**
  * A KVIN value with numeric IDs. Records are ordered by context, item, and property,
- * then by descending time and sequence number.
+ * then by descending time, nanoseconds, and sequence number.
+ *
+ * @param nanos the nanoseconds within the millisecond {@code time}
  */
-public record KvinRecord(long contextId, long itemId, long propertyId, long time, int seqNr, Object value) implements Comparable<KvinRecord> {
+public record KvinRecord(long contextId, long itemId, long propertyId, long time, int nanos, int seqNr, Object value) implements Comparable<KvinRecord> {
 	public KvinRecord() {
-		this(-1, -1, -1, 0, 0, null);
+		this(-1, -1, -1, 0, 0, 0, null);
+	}
+
+	/**
+	 * Creates a record without nanoseconds.
+	 */
+	public KvinRecord(long contextId, long itemId, long propertyId, long time, int seqNr, Object value) {
+		this(contextId, itemId, propertyId, time, 0, seqNr, value);
 	}
 
 	@Override
@@ -28,7 +37,12 @@ public record KvinRecord(long contextId, long itemId, long propertyId, long time
 			// time is reverse
 			return -diffL > 0 ? 1 : -1;
 		}
-		int diff = seqNr - o.seqNr;
+		int diff = nanos - o.nanos;
+		if (diff != 0) {
+			// nanos is reverse
+			return -diff;
+		}
+		diff = seqNr - o.seqNr;
 		if (diff != 0) {
 			// seqNr is reverse
 			return -diff;

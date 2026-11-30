@@ -69,10 +69,13 @@ import java.util.concurrent.ExecutionException;
  * using the same midpoint rule as Parquet's range metadata filter.</p>
  */
 final class SeriesSkippingReader implements CloseableIterable<KvinRow>, CloseableIterator<KvinRow> {
-	// Indexes in the KVIN schema: the series start marker and the first optional
-	// value column (valueInt). Columns 0-4 are the key columns.
+	// Indexes in the KVIN schema: the series start marker, the first and last optional
+	// value columns (valueInt, valueObject), and the nanoseconds. Columns 0-4 are the key
+	// columns.
 	private static final int FIRST_COLUMN = 5;
 	private static final int FIRST_VALUE_COLUMN = 6;
+	private static final int LAST_VALUE_COLUMN = 12;
+	private static final int NANOS_COLUMN = 13;
 	private static final ParquetMetadataConverter CONVERTER = new ParquetMetadataConverter();
 
 	private final Schema schema;
@@ -265,8 +268,8 @@ final class SeriesSkippingReader implements CloseableIterable<KvinRow>, Closeabl
 			for (int i = 0; i < chunks.length; i++) {
 				chunks[i] = byName.get(schema.columns().get(i).name());
 				offsets[i] = indexes.getOffsetIndex(chunks[i].getPath());
-				// fetches do not use the series start marker; value columns without
-				// any value in this row group are not read at all
+				// fetches do not use the series start marker; value columns and nanoseconds
+				// without any value in this row group are not read at all
 				readColumns[i] = i != FIRST_COLUMN && !(i >= FIRST_VALUE_COLUMN && allNull(chunks[i], candidate.getRowCount()));
 			}
 			ranges = rows;
@@ -620,6 +623,11 @@ final class SeriesSkippingReader implements CloseableIterable<KvinRow>, Closeabl
 				long propertyId = page(2, r).getLong(r);
 				long time = page(3, r).getLong(r);
 				int seqNr = page(4, r).getInt(r);
+				int nanos = 0;
+				if (readColumns[NANOS_COLUMN]) {
+					Object value = page(NANOS_COLUMN, r).get(r);
+					nanos = value == null ? 0 : (Integer) value;
+				}
 				if (isCompleted(contextId, itemId, propertyId)
 						|| !keyFilter.matches(itemId, contextId, propertyId, time, seqNr)) {
 					if (series != null) {
@@ -629,13 +637,13 @@ final class SeriesSkippingReader implements CloseableIterable<KvinRow>, Closeabl
 				}
 				// a row has at most one value; keep the first, as before
 				Object value = null;
-				for (int i = FIRST_VALUE_COLUMN; i < readColumns.length && value == null; i++) {
+				for (int i = FIRST_VALUE_COLUMN; i <= LAST_VALUE_COLUMN && value == null; i++) {
 					if (readColumns[i]) {
 						valuesRead++;
 						value = page(i, r).get(r);
 					}
 				}
-				next = new KvinRow(contextId, itemId, propertyId, time, seqNr, value);
+				next = new KvinRow(contextId, itemId, propertyId, time, nanos, seqNr, value);
 				return true;
 			}
 			close();

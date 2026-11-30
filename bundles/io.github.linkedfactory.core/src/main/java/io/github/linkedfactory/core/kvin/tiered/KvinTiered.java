@@ -534,10 +534,10 @@ public class KvinTiered implements Kvin {
 	}
 
 	/**
-	 * The order of the values of one series: by descending time and sequence number.
+	 * The order of the values of one series: by descending time, nanoseconds, and sequence number.
 	 */
 	static final Comparator<KvinTuple> SERIES_ORDER = (a, b) -> {
-		int diff = Long.compare(b.time, a.time);
+		int diff = KvinTuple.compareTime(b, a);
 		return diff != 0 ? diff : Integer.compare(b.seqNr, a.seqNr);
 	};
 
@@ -597,8 +597,9 @@ public class KvinTiered implements Kvin {
 							!candidate.item.equals(prevTuple.item)) {
 						propertyValueCount = 0;
 					} else {
-						// omit duplicates in terms of id, time, and seqNr
-						isDuplicate = prevTuple.time == candidate.time && prevTuple.seqNr == candidate.seqNr;
+						// omit duplicates in terms of id, time, nanos, and seqNr
+						isDuplicate = prevTuple.time == candidate.time && prevTuple.nanos == candidate.nanos
+								&& prevTuple.seqNr == candidate.seqNr;
 					}
 
 					if (min.rest().hasNext()) {
