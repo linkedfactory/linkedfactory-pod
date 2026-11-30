@@ -98,13 +98,12 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
   protected def createJsonResponse(json: JValue): LiftResponse = JsonResponse(json, responseHeaders, S.responseCookies, 200)
 
   serve(path prefix {
-    // check if model parameter is valid
-    case _ if S.param("model").isDefined && Globals.contextModel.vend.isEmpty =>
+    // check if model parameter is valid; other paths under the prefix belong to the web interface
+    case req if isApiPath(req.path.partPath) && S.param("model").isDefined && Globals.contextModel.vend.isEmpty =>
       createErrorResponse(400, "INVALID_MODEL", "The 'model' parameter references a non-existing model. " +
         "Please use a valid model URI or omit the parameter to use the default model.")
     // support OPTIONS requests
-    case list Options req if list.endsWith("values" :: Nil) || list.endsWith("properties" :: Nil) || //
-      list.endsWith("**" :: Nil) || list.endsWith("values" :: "size" :: Nil) =>
+    case list Options req if isApiPath(list) =>
       InMemoryResponse(Array(), responseHeaders, S.responseCookies, 200)
     case list Get req if list.endsWith("values" :: Nil) => serveValues(list, responseType(req))
     case list Post req if list.endsWith("values" :: Nil) &&
@@ -415,6 +414,9 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
    * Returns <code>true</code> if the request names a context with the <code>model</code> parameter
    * but selects no items, properties, or time bounds.
    */
+  protected def isApiPath(list: List[String]): Boolean = list.endsWith("values" :: Nil) ||
+    list.endsWith("properties" :: Nil) || list.endsWith("**" :: Nil) || list.endsWith("values" :: "size" :: Nil)
+
   protected def isContextOnlyRequest: Boolean = S.param("model").isDefined &&
     List("item", "items", "property", "properties", "from", "to").forall(S.param(_).isEmpty)
 

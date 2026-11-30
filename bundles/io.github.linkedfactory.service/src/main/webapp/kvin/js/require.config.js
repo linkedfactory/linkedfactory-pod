@@ -1,7 +1,7 @@
 require.config({
 	urlArgs : "bust=" + (new Date()).getTime(),
 	paths : {
-		view : "/linkedfactory/js/view",
+		view : "/kvin/js/view",
 		d3 : "/classpath/webjars/d3/7.4.4/dist/d3.min",
 		select2 : "/classpath/webjars/select2/4.0.13/dist/js/select2.min",
 		moment : "/classpath/webjars/moment/2.29.3/min/moment-with-locales",

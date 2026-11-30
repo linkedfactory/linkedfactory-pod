@@ -21,12 +21,12 @@ Start Pod with Docker:
 docker run -p 127.0.0.1:8080:8080 -v linkedfactory-pod-workspace:/linkedfactory-pod/workspace linkedfactory/linkedfactory-pod
 ```
 
-Pod is then available at <http://localhost:8080/linkedfactory/>.
+Pod is then available at <http://localhost:8080/kvin/>.
 
 Write a measurement:
 
 ```sh
-curl -H "Content-Type: application/json" http://localhost:8080/linkedfactory/values -d '{
+curl -H "Content-Type: application/json" http://localhost:8080/kvin/values -d '{
   "https://example.org/Press/Frame/StrainGauge": {
     "p:force": [{ "value": 7.10096884, "time": 1541521440000 }]
   }
@@ -36,7 +36,7 @@ curl -H "Content-Type: application/json" http://localhost:8080/linkedfactory/val
 Read it back:
 
 ```sh
-curl -G -d "item=https://example.org/Press/Frame/StrainGauge" -d "property=p:force" http://localhost:8080/linkedfactory/values
+curl -G -d "item=https://example.org/Press/Frame/StrainGauge" -d "property=p:force" http://localhost:8080/kvin/values
 ```
 
 > [!IMPORTANT]

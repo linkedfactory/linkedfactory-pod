@@ -72,7 +72,7 @@ If it is missing, convert the document to Turtle and import that.
 
 |Endpoint
 |`/models`, `/vocab`
-|`/linkedfactory/values`
+|`/kvin/values`
 |===
 
 Both can use the same item IRIs; that is what connects descriptions and measurements.

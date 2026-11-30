@@ -38,7 +38,7 @@ mvn test -Pconfigure -DskipTests
 mvn test
 ----
 
-Pod is available at http://localhost:8080/linkedfactory/.
+Pod is available at http://localhost:8080/kvin/.
 
 The local instance reads its platform configuration from `configurations/default.ttl`.
 Edit that file to try other repository or login settings; xref:reference:configuration.adoc[] describes the options.

@@ -60,7 +60,7 @@ import java.util.concurrent.TimeUnit;
 @Fork(2)
 @Threads(1)
 public class KvinIngestionCsvDiagnosticBenchmark {
-	private static final URI BASE = URIs.createURI("http://foo.com/linkedfactory/");
+	private static final URI BASE = URIs.createURI("http://foo.com/kvin/");
 
 	@State(Scope.Thread)
 	public static class BenchmarkState {
@@ -165,7 +165,7 @@ public class KvinIngestionCsvDiagnosticBenchmark {
 			measuredStage = "postCsvParseOnly";
 			tupleCount = 0;
 			sink.startInvocation(blackhole);
-			MockHttpServletRequest request = new MockHttpServletRequest("http://foo.com/linkedfactory/values");
+			MockHttpServletRequest request = new MockHttpServletRequest("http://foo.com/kvin/values");
 			request.method_$eq("POST");
 			request.body_$eq(csvPayload);
 			request.contentType_$eq("text/csv");
@@ -190,7 +190,7 @@ public class KvinIngestionCsvDiagnosticBenchmark {
 
 		private class BenchmarkService extends KvinService {
 			private BenchmarkService(Kvin sink) {
-				super(Nil$.MODULE$.$colon$colon("linkedfactory"), sink);
+				super(Nil$.MODULE$.$colon$colon("kvin"), sink);
 			}
 
 			@Override

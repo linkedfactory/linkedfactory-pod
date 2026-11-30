@@ -26,7 +26,7 @@ $(function() {
 	var selectedProperties = [];
 	$.ajax({
 		dataType : "json",
-		url : "/linkedfactory/properties",
+		url : "/kvin/properties",
 		data : {
 			item : item,
 		},
@@ -202,7 +202,7 @@ $(function() {
 			params["relativetime"] = true;
 		}
 		params = enilink.encodeParams(params);
-		window.location.href = "/linkedfactory/values?" + params;
-		console.log("/linkedfactory/values?" + params);
+		window.location.href = "/kvin/values?" + params;
+		console.log("/kvin/values?" + params);
 	});
 });

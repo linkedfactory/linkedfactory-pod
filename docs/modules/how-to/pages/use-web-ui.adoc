@@ -7,7 +7,7 @@ For automated access, use the HTTP interfaces instead, see xref:reference:http-i
 
 == Open the Pod views
 
-Open `/linkedfactory/`, locally http://localhost:8080/linkedfactory/.
+Open `/kvin/`, locally http://localhost:8080/kvin/.
 Pod redirects to its dashboard.
 
 The dashboard and asset views show the asset hierarchy built from `lf:contains` relationships in the selected model, see xref:how-to:model-assets.adoc[].

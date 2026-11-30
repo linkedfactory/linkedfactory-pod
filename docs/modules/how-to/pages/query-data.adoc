@@ -11,7 +11,7 @@ Which interface to use depends on what you know in advance:
 |You want to … |Use
 
 |read a series whose item and property you know, as LF JSON or CSV
-|`/linkedfactory/values`
+|`/kvin/values`
 
 |search asset descriptions
 |`/sparql`
@@ -44,7 +44,7 @@ Request the two sample values:
 [source,bash]
 ----
 curl --fail-with-body --get \
-  "$POD_URL/linkedfactory/values" \
+  "$POD_URL/kvin/values" \
   --header 'Accept: application/json' \
   --data-urlencode "model=$POD_MODEL" \
   --data-urlencode 'item=https://example.org/Press/Frame/StrainGauge' \

@@ -5,7 +5,7 @@ define(function() {
 			var deferred = $.Deferred();
 			$.ajax({
 				dataType : "json",
-				url : "/linkedfactory/values",
+				url : "/kvin/values",
 				data : {
 					items : items.join(" "),
 					properties : properties.join(" "),

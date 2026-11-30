@@ -102,7 +102,7 @@ Model permissions are checked wherever eniLINK reads or writes RDF models:
 
 Two interfaces are not covered by model permissions:
 
-* The *time-series API* (`/linkedfactory/values` and the discovery routes) reads and writes the KVIN store directly. Its handler does not check model permissions for each request.
+* The *time-series API* (`/kvin/values` and the discovery routes) reads and writes the KVIN store directly. Its handler does not check model permissions for each request.
 * The *file service* (`/files`) does not check permissions per stored file. Restricting the RDF statement that links a file does not restrict the download.
 
 Protect these interfaces at the network level, for example with a reverse proxy that only lets authorised clients reach them.

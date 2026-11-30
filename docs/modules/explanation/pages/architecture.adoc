@@ -26,7 +26,7 @@ The diagram is written in Mermaid; the documentation site shows its source until
 flowchart TB
   U["Users and integrators"]
   UI["Web interface"]
-  API["Time-series API /linkedfactory/"]
+  API["Time-series API /kvin/"]
   SQ["SPARQL /sparql"]
   RDF["eniLINK model management"]
   KV["KVIN service"]

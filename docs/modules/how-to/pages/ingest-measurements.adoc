@@ -42,7 +42,7 @@ export POD_URL='http://localhost:8080'
 export POD_MODEL='http://linkedfactory.github.io/data/'
 
 curl --fail-with-body \
-  "$POD_URL/linkedfactory/values?model=$POD_MODEL" \
+  "$POD_URL/kvin/values?model=$POD_MODEL" \
   --header 'Content-Type: application/json' \
   --data-binary @measurements.json
 ----

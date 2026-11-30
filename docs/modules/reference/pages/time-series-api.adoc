@@ -6,7 +6,7 @@ For typical requests see xref:how-to:ingest-measurements.adoc[] and xref:how-to:
 
 == Values endpoint
 
-`/linkedfactory/values` supports:
+`/kvin/values` supports:
 
 [cols="1,2",options="header"]
 |===
@@ -35,7 +35,7 @@ DELETE removes the selected measurements permanently.
 Always give model, item, property, and time bounds explicitly.
 The route does not check model permissions, see xref:explanation:security-model.adoc[].
 
-A DELETE on `/linkedfactory/values` with only the `model` parameter deletes all measurements of that model.
+A DELETE on `/kvin/values` with only the `model` parameter deletes all measurements of that model.
 It applies when none of `item`, `items`, `property`, `properties`, `from`, and `to` is given.
 The response is `{"deleted": <count>}` with the number of deleted values.
 The identifiers of the model, its items, and their properties are kept, so new measurements can be added to the model afterwards.
@@ -115,7 +115,7 @@ For CSV insertion, the optional `separator` parameter selects the delimiter; the
 
 == Discovery
 
-Use `/linkedfactory/properties` with `item` and `model` to discover properties.
+Use `/kvin/properties` with `item` and `model` to discover properties.
 
 The handler also exposes descendant discovery using a literal `**` suffix.
 If constructing that URL with curl, use `--globoff` so curl does not interpret URL glob syntax.

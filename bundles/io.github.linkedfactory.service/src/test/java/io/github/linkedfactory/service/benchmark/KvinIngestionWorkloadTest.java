@@ -122,7 +122,7 @@ public class KvinIngestionWorkloadTest {
 
 	private static List<KvinTuple> parseCsv(byte[] payload) throws Exception {
 		List<KvinTuple> tuples = new ArrayList<>();
-		CsvFormatParser parser = new CsvFormatParser(URIs.createURI("http://foo.com/linkedfactory/"), ',',
+		CsvFormatParser parser = new CsvFormatParser(URIs.createURI("http://foo.com/kvin/"), ',',
 				new ByteArrayInputStream(payload));
 		parser.setContext(KvinIngestionWorkload.CONTEXT);
 		try (IExtendedIterator<KvinTuple> iterator = parser.parse()) {

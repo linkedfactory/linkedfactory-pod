@@ -30,7 +30,7 @@ class LoadNavigation(itemUri: URI) {
       val result = {
         val item = S.param("item").map(URIs.createURI(_)) openOr itemUri
         val renderResult = CurrentContext.withSubject(item) {
-          TemplateHelpers.render("linkedfactory" :: "_navigation" :: Nil)
+          TemplateHelpers.render("kvin" :: "_navigation" :: Nil)
         }
         renderResult map {
           case (html, script) =>

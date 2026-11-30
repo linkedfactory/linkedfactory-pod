@@ -69,7 +69,7 @@ public class KvinHttpTest extends Mockito {
 	KvinService kvinService;
 
 	public KvinHttpTest() {
-		kvinService = new KvinService(Nil$.MODULE$.$colon$colon("linkedfactory"), new DelegatingKvin(() -> this.store)) {
+		kvinService = new KvinService(Nil$.MODULE$.$colon$colon("kvin"), new DelegatingKvin(() -> this.store)) {
 			@Override
 			public Function0<Box<LiftResponse>> apply(Req in) {
 				IModelSet ms = Globals.contextModelSet().vend().openOr(null);
@@ -143,7 +143,7 @@ public class KvinHttpTest extends Mockito {
 	@Before
 	public void setup() throws IOException {
 		this.httpClient = mock(CloseableHttpClient.class);
-		this.kvinHttp = new KvinHttp("http://example.org/linkedfactory/") {
+		this.kvinHttp = new KvinHttp("http://example.org/kvin/") {
 			@Override
 			public CloseableHttpClient getHttpClient() {
 				return httpClient;

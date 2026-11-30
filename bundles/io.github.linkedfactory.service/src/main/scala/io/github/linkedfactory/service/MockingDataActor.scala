@@ -72,7 +72,7 @@ class MockingDataActor(serverUrl: String, machines: Int) extends LiftActor with 
   }
 
   private def postSensorDataToValueStore(time: String): Unit = {
-    val postPath = "linkedfactory/demofactory/values"
+    val postPath = "kvin/demofactory/values"
 
     val fields = (1 to machines).flatMap { m =>
       (for (i <- 1 to 10) yield {

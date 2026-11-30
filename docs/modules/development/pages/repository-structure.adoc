@@ -14,7 +14,7 @@ The code is written in Java and Scala.
 |KVIN data model and value stores, RDF4J integration (`kvin:` SAIL and SPARQL service, `fts:` full-text search), command-line tool.
 
 |`bundles/io.github.linkedfactory.service`
-|Service layer on eniLINK and Lift: the `/linkedfactory/values` API, value-store configuration, MQTT bridge, web views. The default service configuration is `src/main/resources/OSGI-INF/io.github.linkedfactory.service-default.ttl`.
+|Service layer on eniLINK and Lift: the `/kvin/values` API, value-store configuration, MQTT bridge, web views. The default service configuration is `src/main/resources/OSGI-INF/io.github.linkedfactory.service-default.ttl`.
 
 |`bundles/io.github.linkedfactory.opcua`
 |Conversion of OPC UA NodeSets to RDF.

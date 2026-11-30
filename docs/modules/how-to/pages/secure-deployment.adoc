@@ -56,15 +56,20 @@ The property affects the browser interface only; permissions are still checked p
 
 == Protect the time-series API and the file service
 
-`/linkedfactory/` and `/files` do not check model permissions.
+The time-series API and `/files` do not check model permissions.
 Put Pod behind a reverse proxy or gateway and allow these paths only for authorised clients, for example the collectors that write measurements.
+
+The time-series API shares the prefix `/kvin/` with the web interface.
+Its paths end in `/values`, `/properties`, or `/**`, and can have an item path before that suffix, for example `/kvin/machine1/values`.
+Match these suffixes in your rules; a rule for the whole prefix also blocks the web interface.
+The charts of the web interface read measurements through the time-series API, so users of the web interface need access to the reading routes.
 Also limit the upload size for `/files` there.
 
 When writing gateway rules, classify requests by endpoint, not by method:
 
-* `POST /linkedfactory/values` writes measurements when the body is LF JSON or CSV, but reads them when the body is a form (`application/x-www-form-urlencoded`).
+* `POST /kvin/values` writes measurements when the body is LF JSON or CSV, but reads them when the body is a form (`application/x-www-form-urlencoded`).
 * `POST /sparql` runs a query or an update, depending on its parameters.
-* `DELETE /linkedfactory/values` deletes measurements. With only the `model` parameter it deletes all measurements of that model.
+* `DELETE /kvin/values` deletes measurements. With only the `model` parameter it deletes all measurements of that model.
 
 == Use HTTPS
 
@@ -81,7 +86,7 @@ Configure persistent storage as described in xref:reference:configuration.adoc[]
 Test each interface with an anonymous request, a reader, a writer, and an administrator:
 
 * SPARQL queries and updates on `/sparql`, including `SERVICE <kvin:>` queries
-* reads, writes, discovery, and deletion on `/linkedfactory/`
+* reads, writes, discovery, and deletion on the time-series API, for example `/kvin/values`
 * import, replacement, and deletion on `/models` and `/vocab`
 * uploads and downloads on `/files`
 * requests that name a different `model`

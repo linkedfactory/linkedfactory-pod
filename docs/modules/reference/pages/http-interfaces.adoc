@@ -10,19 +10,24 @@ The default model is `http://linkedfactory.github.io/data/`.
 |===
 |Path |Methods |Purpose |Provided by
 
-|`/linkedfactory/values`
+|`/kvin/values`
 |GET, POST, DELETE
 |Read, write, or delete measurements, see xref:reference:time-series-api.adoc[].
 |Pod
 
-|`/linkedfactory/properties`
+|`/kvin/properties`
 |GET
 |List the measured properties of an item.
 |Pod
 
-|`/linkedfactory/**`
+|`/kvin/**`
 |GET
 |List descendants of an item; `**` is a literal suffix.
+|Pod
+
+|`/kvin/`, `/kvin/dashboard`, `+/kvin/{item path}/view+`
+|GET
+|Web interface, see xref:how-to:use-web-ui.adoc[].
 |Pod
 
 |`/sparql`
@@ -46,7 +51,7 @@ The default model is `http://linkedfactory.github.io/data/`.
 |eniLINK
 |===
 
-`POST /linkedfactory/values` reads measurements when the body is a form (`application/x-www-form-urlencoded`) and writes them when the body is LF JSON, CSV, or line protocol.
+`POST /kvin/values` reads measurements when the body is a form (`application/x-www-form-urlencoded`) and writes them when the body is LF JSON, CSV, or line protocol.
 
 eniLINK also contains support for the Linked Data Platform; it has no route unless a deployment registers one, see xref:reference:ldp.adoc[].
 
@@ -59,7 +64,7 @@ Which routes check model permissions is described in xref:explanation:security-m
 |Format |Used for
 
 |LF JSON, CSV
-|Measurements on `/linkedfactory/values`
+|Measurements on `/kvin/values`
 
 |SPARQL results JSON, CSV
 |Results of SELECT and ASK queries

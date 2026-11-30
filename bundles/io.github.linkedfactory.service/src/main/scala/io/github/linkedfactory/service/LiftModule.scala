@@ -48,15 +48,15 @@ class LiftModule {
 
   def sitemapMutator: SiteMap => SiteMap = {
     val entries = List[Menu](
-      Menu("linkedfactory.redirect.dashboard", S ? "") / "linkedfactory" / "index" >> Hidden >> EarlyResponse(() => Full(RedirectResponse("/linkedfactory/dashboard"))),
-      Menu("linkedfactory.redirect.dashboard2", S ? "") / "linkedfactory" >> Hidden >> EarlyResponse(() => Full(RedirectResponse("/linkedfactory/dashboard"))),
-      Menus.application("linkedfactory", List("linkedfactory"), List(
-        Menu("linkedfactory.dashboard", S ? "Dashboard") / "linkedfactory" / "dashboard" submenus {
+      Menu("linkedfactory.redirect.dashboard", S ? "") / "kvin" / "index" >> Hidden >> EarlyResponse(() => Full(RedirectResponse("/kvin/dashboard"))),
+      Menu("linkedfactory.redirect.dashboard2", S ? "") / "kvin" >> Hidden >> EarlyResponse(() => Full(RedirectResponse("/kvin/dashboard"))),
+      Menus.application("linkedfactory", List("kvin"), List(
+        Menu("linkedfactory.dashboard", S ? "Dashboard") / "kvin" / "dashboard" submenus {
           Menu(LiftModule.VIEW_MENU)
         },
-        Menu("linkedfactory.watch", S ? "Watch") / "linkedfactory" / "watch" >> Hidden,
+        Menu("linkedfactory.watch", S ? "Watch") / "kvin" / "watch" >> Hidden,
         // add entry for examples
-        Menu(Loc("linkedfactory.examples", Link(List("linkedfactory", "examples"), true, "linkedfactory/examples/index"), "Example Content", Hidden)) //
+        Menu(Loc("linkedfactory.examples", Link(List("kvin", "examples"), true, "kvin/examples/index"), "Example Content", Hidden)) //
         )))
 
     Menus.sitemapMutator(entries)
@@ -86,7 +86,7 @@ class LiftModule {
       shutdownHooks :+= (() => kvin.close())
       val kvinSvc = FrameworkUtil.getBundle(getClass).getBundleContext.registerService(classOf[Kvin], kvin, new util.Hashtable[String, Object]())
       shutdownHooks :+= (() => kvinSvc.unregister())
-      LiftRules.statelessDispatch.append(new KvinService("linkedfactory" :: Nil, kvin))
+      LiftRules.statelessDispatch.append(new KvinService("kvin" :: Nil, kvin))
     }
 
     // ensure that the fixed data model is always used
@@ -134,7 +134,7 @@ class LiftModule {
 class ItemLoc(override val name: String,
     override val text: Loc.LinkText[URI],
     val suffix: String,
-    val prefix: String = "linkedfactory") extends Loc[URI] {
+    val prefix: String = "kvin") extends Loc[URI] {
   import net.liftweb.sitemap._
   import LocPath._
 

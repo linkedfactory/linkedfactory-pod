@@ -90,7 +90,7 @@ object TestData {
  * Unit tests for the KVIN service endpoint
  */
 class KvinServiceTest {
-  private val kvinService: KvinService = new KvinService("linkedfactory" :: Nil, KvinServiceTest.store) {
+  private val kvinService: KvinService = new KvinService("kvin" :: Nil, KvinServiceTest.store) {
     override def apply(in: Req): () => Box[LiftResponse] = {
       try {
         Globals.contextModelSet.vend.map(_.getUnitOfWork.begin)
@@ -132,7 +132,7 @@ class KvinServiceTest {
     case _ => ""
   }
 
-  val baseUrl = "http://foo.com/linkedfactory/values"
+  val baseUrl = "http://foo.com/kvin/values"
 
   private def createModel(uri: URI): Unit = {
     val uow = KvinServiceTest.modelSet.getUnitOfWork
@@ -371,6 +371,20 @@ class KvinServiceTest {
   }
 
   @Test
+  def webInterfacePathsAreNotHandled(): Unit = {
+    // the web interface shares the /kvin prefix, so its pages must reach the sitemap even with an invalid model
+    for (url <- List("http://foo.com/kvin/dashboard", "http://foo.com/kvin/machine1/view")) {
+      val req = toReq(new MockHttpServletRequest(url) {
+        method = "GET"
+        parameters = List(("model", "invalid:model"))
+      })
+      S.statelessInit(req) {
+        assertFalse(url, kvinService.isDefinedAt(req))
+      }
+    }
+  }
+
+  @Test
   def queryDataWithTooLargeLimitReturnsExplicitError(): Unit = {
     val getReq = new MockHttpServletRequest(baseUrl) {
       method = "GET"
@@ -489,7 +503,7 @@ class KvinServiceTest {
     }
     assertEquals(Full(200), kvinRest(toReq(postReq))().map(_.toResponse.code))
 
-    val getReq = new MockHttpServletRequest("http://foo.com/linkedfactory/properties") {
+    val getReq = new MockHttpServletRequest("http://foo.com/kvin/properties") {
       method = "GET"
       parameters = List(("item", "http://example.org/item2"))
       headers = (("Accept", "application/json" :: Nil) :: Nil).toMap

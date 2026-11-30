@@ -27,7 +27,7 @@ class LoadFeatures {
     val ctx = CurrentContext.value
 
     def renderTemplate = CurrentContext.withValue(ctx) {
-      TemplateHelpers.render("linkedfactory" :: "_features" :: Nil)
+      TemplateHelpers.render("kvin" :: "_features" :: Nil)
     }
 
     val id = nextFuncName

@@ -187,7 +187,7 @@ public class KvinIngestionBenchmark {
 
 		public void putCsvDirect() throws IOException {
 			CsvFormatParser parser = new CsvFormatParser(
-					URIs.createURI("http://foo.com/linkedfactory/"), ',',
+					URIs.createURI("http://foo.com/kvin/"), ',',
 					new ByteArrayInputStream(csvPayload));
 			parser.setContext(KvinIngestionWorkload.CONTEXT);
 			try (IExtendedIterator<KvinTuple> tuples = parser.parse()) {
@@ -204,7 +204,7 @@ public class KvinIngestionBenchmark {
 
 		private void post(byte[] payload, String contentType, KvinService targetService,
 				boolean writesMeasuredTuples) throws IOException {
-			MockHttpServletRequest request = new MockHttpServletRequest("http://foo.com/linkedfactory/values");
+			MockHttpServletRequest request = new MockHttpServletRequest("http://foo.com/kvin/values");
 			request.method_$eq("POST");
 			request.body_$eq(payload);
 			request.contentType_$eq(contentType);
@@ -225,7 +225,7 @@ public class KvinIngestionBenchmark {
 			private final boolean parseOnly;
 
 			private BenchmarkService(boolean parseOnly) {
-				super(Nil$.MODULE$.$colon$colon("linkedfactory"), store);
+				super(Nil$.MODULE$.$colon$colon("kvin"), store);
 				this.parseOnly = parseOnly;
 			}
 

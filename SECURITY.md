@@ -14,7 +14,7 @@ Only the maintainers can see the report. They are notified by GitHub and will ge
 ## What to include
 
 - The affected version or commit of LinkedFactory Pod
-- The affected component or endpoint, for example `/linkedfactory/values` or `/sparql`
+- The affected component or endpoint, for example `/kvin/values` or `/sparql`
 - Steps to reproduce, and the configuration used if it differs from the supplied defaults
 - The impact you expect, for example data disclosure or unauthorised writes
 

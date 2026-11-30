@@ -14,7 +14,7 @@ docker run --name linkedfactory-pod \
 ----
 
 The container runs in the foreground; use a second terminal for the next steps.
-Open http://localhost:8080/linkedfactory/ and wait until the page appears.
+Open http://localhost:8080/kvin/ and wait until the page appears.
 
 The local instance uses these defaults, which the rest of the documentation also uses:
 
