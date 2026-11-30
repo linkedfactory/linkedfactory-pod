@@ -508,4 +508,166 @@ public class TableFileTest {
 		// closing the file closes the last group
 		assertEquals(25, times().size());
 	}
+
+	private static final java.util.Comparator<KvinRecord> NEWEST_FIRST = java.util.Comparator
+			.comparingLong(KvinRecord::time).thenComparingInt(KvinRecord::nanos)
+			.thenComparingInt(KvinRecord::seqNr).reversed();
+
+	private static List<String> keys(List<KvinRecord> records) {
+		return records.stream().map(r -> r.time() + "." + r.nanos() + "." + r.seqNr()).toList();
+	}
+
+	private static List<String> expected(List<KvinRecord> written, long end, long begin, long limit) {
+		return keys(written.stream().filter(r -> r.time() >= begin && r.time() <= end)
+				.sorted(NEWEST_FIRST).limit(limit).toList());
+	}
+
+	@Test
+	public void ordersOutOfOrderRecordsWhenReadBetweenWrites() throws IOException {
+		java.util.Random random = new java.util.Random(42);
+		List<KvinRecord> written = new java.util.ArrayList<>();
+		try (TableFile tableFile = new TableFile(tablePath)) {
+			for (int i = 0; i < 2000; i++) {
+				// mostly ascending, every fifth record before the newest one
+				long time = i % 5 == 0 ? random.nextInt(i + 1) : i;
+				KvinRecord record = new KvinRecord(1L, 1L, 1L, time, random.nextInt(3), i, new byte[]{1});
+				tableFile.put(record);
+				written.add(record);
+				if (i % 37 == 0) {
+					long end = random.nextInt(i + 1);
+					long begin = random.nextInt((int) end + 1);
+					assertEquals(expected(written, end, begin, 10),
+							keys(tableFile.fetch(1L, 1L, 1L, end, begin, 10, 0, null).toList()));
+					assertEquals(expected(written, Long.MAX_VALUE, 0, Long.MAX_VALUE),
+							keys(tableFile.fetch(1L, 1L, 1L, Long.MAX_VALUE).toList()));
+				}
+			}
+		}
+		try (TableFile reopened = new TableFile(tablePath)) {
+			assertEquals(expected(written, Long.MAX_VALUE, 0, Long.MAX_VALUE),
+					keys(reopened.fetch(1L, 1L, 1L, Long.MAX_VALUE).toList()));
+			assertEquals(expected(written, 1500, 1000, Long.MAX_VALUE),
+					keys(reopened.fetch(1L, 1L, 1L, 1500, 1000, Long.MAX_VALUE, 0, null).toList()));
+		}
+	}
+
+	@Test
+	public void deletesRangesOfOutOfOrderRecords() throws IOException {
+		List<KvinRecord> written = new java.util.ArrayList<>();
+		try (TableFile tableFile = new TableFile(tablePath)) {
+			// even times in order, then odd times out of order, without a read in between
+			for (int time = 0; time < 100; time += 2) {
+				written.add(new KvinRecord(1L, 1L, 1L, time, 0, new byte[]{1}));
+			}
+			for (int time = 99; time > 0; time -= 2) {
+				written.add(new KvinRecord(1L, 1L, 1L, time, 0, new byte[]{1}));
+			}
+			tableFile.put(written);
+			assertEquals(41, tableFile.delete(1L, 1L, 1L, 60, 20));
+			written.removeIf(r -> r.time() >= 20 && r.time() <= 60);
+			assertEquals(expected(written, Long.MAX_VALUE, 0, Long.MAX_VALUE),
+					keys(tableFile.fetch(1L, 1L, 1L, Long.MAX_VALUE).toList()));
+
+			// deleting the newest records, the next ones are again in order
+			assertEquals(10, tableFile.delete(1L, 1L, 1L, Long.MAX_VALUE, 90));
+			written.removeIf(r -> r.time() >= 90);
+			for (KvinRecord record : List.of(new KvinRecord(1L, 1L, 1L, 95, 0, new byte[]{1}),
+					new KvinRecord(1L, 1L, 1L, 50, 0, new byte[]{1}))) {
+				tableFile.put(record);
+				written.add(record);
+			}
+			assertEquals(expected(written, Long.MAX_VALUE, 0, Long.MAX_VALUE),
+					keys(tableFile.fetch(1L, 1L, 1L, Long.MAX_VALUE).toList()));
+		}
+		try (TableFile reopened = new TableFile(tablePath)) {
+			assertEquals(expected(written, Long.MAX_VALUE, 0, Long.MAX_VALUE),
+					keys(reopened.fetch(1L, 1L, 1L, Long.MAX_VALUE).toList()));
+		}
+	}
+
+	@Test(timeout = 60_000)
+	public void readsConsistentSeriesWhileWriting() throws Exception {
+		int count = 20_000;
+		try (TableFile tableFile = new TableFile(tablePath)) {
+			java.util.concurrent.atomic.AtomicBoolean writing = new java.util.concurrent.atomic.AtomicBoolean(true);
+			java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+			List<Thread> readers = new java.util.ArrayList<>();
+			for (int t = 0; t < 3; t++) {
+				Thread reader = new Thread(() -> {
+					try {
+						int previousSize = 0;
+						while (writing.get()) {
+							List<KvinRecord> records = tableFile.fetch(1L, 1L, 1L, Long.MAX_VALUE).toList();
+							assertTrue(records.size() >= previousSize);
+							previousSize = records.size();
+							for (int i = 1; i < records.size(); i++) {
+								assertTrue(NEWEST_FIRST.compare(records.get(i - 1), records.get(i)) < 0);
+							}
+						}
+					} catch (Throwable e) {
+						failure.compareAndSet(null, e);
+					}
+				});
+				reader.start();
+				readers.add(reader);
+			}
+			try {
+				for (int i = 0; i < count; i++) {
+					// every tenth record is before the newest one
+					long time = i % 10 == 0 ? i / 2 : i;
+					tableFile.put(new KvinRecord(1L, 1L, 1L, time, 0, i, new byte[]{1}));
+				}
+			} finally {
+				writing.set(false);
+				for (Thread reader : readers) {
+					reader.join();
+				}
+			}
+			if (failure.get() != null) {
+				throw new AssertionError(failure.get());
+			}
+			assertEquals(count, tableFile.fetch(1L, 1L, 1L, Long.MAX_VALUE).toList().size());
+		}
+	}
+
+	@Test(timeout = 60_000)
+	public void findsPropertyWhileNewPropertiesAreAdded() throws Exception {
+		int properties = 20_000;
+		try (TableFile tableFile = new TableFile(tablePath)) {
+			// the property that the readers look up, after all others that are added
+			tableFile.put(new KvinRecord(1L, 1L, properties, 1, 0, new byte[]{1}));
+			java.util.concurrent.atomic.AtomicBoolean writing = new java.util.concurrent.atomic.AtomicBoolean(true);
+			java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+			List<Thread> readers = new java.util.ArrayList<>();
+			for (int t = 0; t < 3; t++) {
+				Thread reader = new Thread(() -> {
+					try {
+						while (writing.get()) {
+							List<KvinRecord> records = tableFile.fetch(1L, (long) properties, 1L, 10).toList();
+							assertEquals(1, records.size());
+							assertEquals(properties, records.get(0).propertyId());
+						}
+					} catch (Throwable e) {
+						failure.compareAndSet(null, e);
+					}
+				});
+				reader.start();
+				readers.add(reader);
+			}
+			try {
+				// descending, so that each property is inserted at the start of the list and moves the others
+				for (long property = properties - 1; property >= 0; property--) {
+					tableFile.put(new KvinRecord(1L, 1L, property, 1, 0, new byte[]{1}));
+				}
+			} finally {
+				writing.set(false);
+				for (Thread reader : readers) {
+					reader.join();
+				}
+			}
+			if (failure.get() != null) {
+				throw new AssertionError(failure.get());
+			}
+		}
+	}
 }

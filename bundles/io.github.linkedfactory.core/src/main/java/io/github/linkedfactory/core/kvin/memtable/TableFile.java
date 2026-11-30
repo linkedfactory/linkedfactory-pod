@@ -162,7 +162,7 @@ public class TableFile implements KvinRecordStore {
 		previousContextId = record.contextId();
 		previousPropertyId = record.propertyId();
 
-		addRange(icp, record.propertyId(), recordStart);
+		addRange(icp, record.propertyId(), recordStart, record.time(), record.nanos(), record.seqNr());
 		if (buffer.position() - groupStart >= MAX_GROUP_BYTES) {
 			commit();
 		}
@@ -277,12 +277,13 @@ public class TableFile implements KvinRecordStore {
 		long nextTimeThreshold = end;
 
 		for (ItemData itemData : selected) {
-			OffsetList ranges = getSortedRanges(itemData);
-			for (int i = 0; i < ranges.size; i++) {
-				int recordStart = ranges.a[i];
+			Offsets offsets = sortedOffsets(itemData);
+			// the offsets are in ascending order, so the values are read backwards from the newest one up to end
+			for (int i = upperBoundOfTime(offsets.a(), 0, offsets.size(), end) - 1; i >= 0; i--) {
+				int recordStart = offsets.a()[i];
 				long time = readTime(recordStart);
-				if (time > end || time < begin) {
-					continue;
+				if (time < begin) {
+					break;
 				}
 				if (interval > 0 && time > nextTimeThreshold) {
 					continue;
@@ -412,7 +413,8 @@ public class TableFile implements KvinRecordStore {
 	/**
 	 * A value record read from the file, added to the index when its group is complete.
 	 */
-	private record PendingRecord(ItemWithContext key, long propertyId, int recordStart) {
+	private record PendingRecord(ItemWithContext key, long propertyId, int recordStart, long time, int nanos,
+	                             int seqNr) {
 	}
 
 	/**
@@ -537,94 +539,162 @@ public class TableFile implements KvinRecordStore {
 	}
 
 	List<ItemData> getSelectedItemData(List<ItemData> itemDataList, Long propertyId) {
-		if (propertyId == null) {
-			synchronized (itemDataList) {
+		// writes may insert the series of a new property into the list at the same time
+		synchronized (itemDataList) {
+			if (propertyId == null) {
 				return new ArrayList<>(itemDataList);
 			}
+			int index = findIndex(itemDataList, propertyId);
+			if (index < 0) {
+				return Collections.emptyList();
+			}
+			return Collections.singletonList(itemDataList.get(index));
 		}
-		int index = findIndex(itemDataList, propertyId);
-		if (index < 0) {
-			return Collections.emptyList();
-		}
-		return Collections.singletonList(itemDataList.get(index));
 	}
 
-	OffsetList getSortedRanges(ItemData itemData) {
-		synchronized (itemData.unsorted) {
-			if (!itemData.unsorted.isEmpty()) {
-				OffsetList merged = new OffsetList(
-						(itemData.sorted != null ? itemData.sorted.size : 0) + itemData.unsorted.size);
-				if (itemData.sorted != null) {
-					merged.addAll(itemData.sorted);
+	/**
+	 * The first <code>size</code> entries of <code>a</code>, which are never changed afterwards.
+	 */
+	record Offsets(int[] a, int size) {
+	}
+
+	/**
+	 * Returns the offsets of the series in ascending order of time, nanoseconds and sequence
+	 * number. Records that were added out of order are sorted and merged outside the lock of the
+	 * series, so that writes to it are not blocked while a large series is merged.
+	 */
+	Offsets sortedOffsets(ItemData itemData) {
+		while (true) {
+			int[] sorted;
+			int sortedSize;
+			int[] unsorted;
+			int version;
+			synchronized (itemData) {
+				if (itemData.unsorted.isEmpty()) {
+					return new Offsets(itemData.sorted, itemData.sortedSize);
 				}
-				merged.addAll(itemData.unsorted);
-				itemData.unsorted.clear();
-				sortOffsets(merged);
-				itemData.sorted = merged;
+				sorted = itemData.sorted;
+				sortedSize = itemData.sortedSize;
+				unsorted = Arrays.copyOf(itemData.unsorted.a, itemData.unsorted.size);
+				version = itemData.version;
 			}
-			return itemData.sorted != null ? itemData.sorted : OffsetList.EMPTY;
+			int[] merged = merge(sorted, sortedSize, unsorted);
+			synchronized (itemData) {
+				// another merge or a delete replaced the offsets in the meantime
+				if (itemData.version == version) {
+					installMerged(itemData, sortedSize, merged, unsorted.length);
+					return new Offsets(itemData.sorted, itemData.sortedSize);
+				}
+			}
 		}
+	}
+
+	/**
+	 * Replaces the offsets of the series with the merged ones, which contain the first
+	 * <code>sortedSize</code> sorted and the first <code>unsortedCount</code> unsorted offsets.
+	 * The offsets that were appended since are kept, as all of them are after the merged ones.
+	 */
+	private static void installMerged(ItemData itemData, int sortedSize, int[] merged, int unsortedCount) {
+		int appended = itemData.sortedSize - sortedSize;
+		int[] result = Arrays.copyOf(merged, merged.length + appended);
+		System.arraycopy(itemData.sorted, sortedSize, result, merged.length, appended);
+		itemData.sorted = result;
+		itemData.sortedSize = result.length;
+		itemData.unsorted.removeFirst(unsortedCount);
+		itemData.version++;
+	}
+
+	/**
+	 * Sorts the unsorted offsets and merges them into the first <code>sortedSize</code> sorted
+	 * ones. An unsorted record is placed after the sorted records with the same key.
+	 */
+	private int[] merge(int[] sorted, int sortedSize, int[] unsorted) {
+		record Key(long time, int nanos, int seqNr, int offset) {
+		}
+		Key[] keys = new Key[unsorted.length];
+		for (int i = 0; i < unsorted.length; i++) {
+			int rs = unsorted[i];
+			keys[i] = new Key(readTime(rs), readNanos(rs), readSeqNr(rs), rs);
+		}
+		// stable, so records with the same key keep the order in which they were written
+		Arrays.sort(keys, Comparator.comparingLong(Key::time).thenComparingInt(Key::nanos)
+				.thenComparingInt(Key::seqNr));
+		int[] result = new int[sortedSize + unsorted.length];
+		int src = 0;
+		int dst = 0;
+		for (Key key : keys) {
+			int pos = upperBound(sorted, src, sortedSize, key.time(), key.nanos(), key.seqNr());
+			System.arraycopy(sorted, src, result, dst, pos - src);
+			dst += pos - src;
+			src = pos;
+			result[dst++] = key.offset();
+		}
+		System.arraycopy(sorted, src, result, dst, sortedSize - src);
+		return result;
+	}
+
+	/**
+	 * The index of the first offset in [from, to) whose key is after the given one.
+	 */
+	private int upperBound(int[] a, int from, int to, long time, int nanos, int seqNr) {
+		int low = from;
+		int high = to;
+		while (low < high) {
+			int mid = (low + high) >>> 1;
+			if (compareKey(a[mid], time, nanos, seqNr) <= 0) {
+				low = mid + 1;
+			} else {
+				high = mid;
+			}
+		}
+		return low;
+	}
+
+	/**
+	 * The index of the first offset in [from, to) whose time is after the given one.
+	 */
+	private int upperBoundOfTime(int[] a, int from, int to, long time) {
+		int low = from;
+		int high = to;
+		while (low < high) {
+			int mid = (low + high) >>> 1;
+			if (readTime(a[mid]) <= time) {
+				low = mid + 1;
+			} else {
+				high = mid;
+			}
+		}
+		return low;
+	}
+
+	/**
+	 * Compares the key of the record with the given key.
+	 */
+	private int compareKey(int recordStart, long time, int nanos, int seqNr) {
+		int p = keyStart(recordStart);
+		long t = Varint.readUnsigned(buffer, p);
+		if (t != time) {
+			return Long.compare(t, time);
+		}
+		p += Varint.firstToLength(buffer.get(p));
+		int n = (int) Varint.readUnsigned(buffer, p);
+		if (n != nanos) {
+			return Integer.compare(n, nanos);
+		}
+		p += Varint.firstToLength(buffer.get(p));
+		return Integer.compare((int) Varint.readUnsigned(buffer, p), seqNr);
 	}
 
 	long size(ItemData itemData) {
-		synchronized (itemData.unsorted) {
-			OffsetList sorted = itemData.sorted;
-			return (sorted != null ? sorted.size : 0) + itemData.unsorted.size;
+		synchronized (itemData) {
+			return itemData.sortedSize + itemData.unsorted.size;
 		}
 	}
 
 	boolean isEmpty(ItemData itemData) {
-		if (itemData.sorted != null && !itemData.sorted.isEmpty()) {
-			return false;
+		synchronized (itemData) {
+			return itemData.sortedSize == 0 && itemData.unsorted.isEmpty();
 		}
-		synchronized (itemData.unsorted) {
-			return itemData.unsorted.isEmpty();
-		}
-	}
-
-	// ---- primitive-offset sort (descending time, then descending nanos and seqNr) ----
-
-	void sortOffsets(OffsetList list) {
-		quicksort(list.a, 0, list.size - 1);
-	}
-
-	private void quicksort(int[] a, int lo, int hi) {
-		while (lo < hi) {
-			int pivot = a[lo + (hi - lo) / 2];
-			int i = lo, j = hi;
-			while (i <= j) {
-				while (compareOffsets(a[i], pivot) < 0) i++;
-				while (compareOffsets(a[j], pivot) > 0) j--;
-				if (i <= j) {
-					int t = a[i];
-					a[i] = a[j];
-					a[j] = t;
-					i++;
-					j--;
-				}
-			}
-			if (j - lo < hi - i) {
-				quicksort(a, lo, j);
-				lo = i;
-			} else {
-				quicksort(a, i, hi);
-				hi = j;
-			}
-		}
-	}
-
-	int compareOffsets(int a, int b) {
-		long timeA = readTime(a);
-		long timeB = readTime(b);
-		if (timeA != timeB) {
-			return Long.compare(timeB, timeA);
-		}
-		int nanosA = readNanos(a);
-		int nanosB = readNanos(b);
-		if (nanosA != nanosB) {
-			return Integer.compare(nanosB, nanosA);
-		}
-		return Integer.compare(readSeqNr(b), readSeqNr(a));
 	}
 
 	// ---- record navigation from a single start offset ----
@@ -743,37 +813,40 @@ public class TableFile implements KvinRecordStore {
 		return value;
 	}
 
+	/**
+	 * Removes the offsets of the records in the time range [begin, end] and returns their number.
+	 * Merges the unsorted offsets first, so that the removed ones form one range.
+	 */
 	long removeByRange(ItemData itemData, long begin, long end) {
-		long removed = 0;
-
-		synchronized (itemData.unsorted) {
-			OffsetList kept = new OffsetList(itemData.unsorted.size);
-			for (int i = 0; i < itemData.unsorted.size; i++) {
-				int rs = itemData.unsorted.a[i];
-				long time = readTime(rs);
-				if (time >= begin && time <= end) {
-					removed++;
-				} else {
-					kept.add(rs);
-				}
+		synchronized (itemData) {
+			if (!itemData.unsorted.isEmpty()) {
+				int[] unsorted = Arrays.copyOf(itemData.unsorted.a, itemData.unsorted.size);
+				installMerged(itemData, itemData.sortedSize, merge(itemData.sorted, itemData.sortedSize, unsorted),
+						unsorted.length);
 			}
-			itemData.unsorted.replaceWith(kept);
-		}
-
-		if (itemData.sorted != null && !itemData.sorted.isEmpty()) {
-			OffsetList remaining = new OffsetList(itemData.sorted.size);
-			for (int i = 0; i < itemData.sorted.size; i++) {
-				int rs = itemData.sorted.a[i];
-				long time = readTime(rs);
-				if (time >= begin && time <= end) {
-					removed++;
-				} else {
-					remaining.add(rs);
-				}
+			int[] sorted = itemData.sorted;
+			int size = itemData.sortedSize;
+			int from = begin == Long.MIN_VALUE ? 0 : upperBoundOfTime(sorted, 0, size, begin - 1);
+			int to = upperBoundOfTime(sorted, from, size, end);
+			int removed = to - from;
+			if (removed == 0) {
+				return 0;
 			}
+			// a new array, as fetches may still read the current one
+			int[] remaining = new int[size - removed];
+			System.arraycopy(sorted, 0, remaining, 0, from);
+			System.arraycopy(sorted, to, remaining, from, size - to);
 			itemData.sorted = remaining;
+			itemData.sortedSize = remaining.length;
+			if (remaining.length > 0) {
+				int last = remaining[remaining.length - 1];
+				itemData.lastTime = readTime(last);
+				itemData.lastNanos = readNanos(last);
+				itemData.lastSeqNr = readSeqNr(last);
+			}
+			itemData.version++;
+			return removed;
 		}
-		return removed;
 	}
 
 	/**
@@ -811,7 +884,7 @@ public class TableFile implements KvinRecordStore {
 					}
 					for (Object entry : pending) {
 						if (entry instanceof PendingRecord r) {
-							addRange(r.key(), r.propertyId(), r.recordStart());
+							addRange(r.key(), r.propertyId(), r.recordStart(), r.time(), r.nanos(), r.seqNr());
 						} else {
 							((Tombstone) entry).apply(this);
 						}
@@ -834,15 +907,17 @@ public class TableFile implements KvinRecordStore {
 					long contextId = sharedPrefix < 2 ? Varint.readUnsigned(bb) : contextIdState;
 					long propertyId = sharedPrefix < 3 ? Varint.readUnsigned(bb) : propertyIdState;
 					// validate that the key can be parsed
-					Varint.readUnsigned(bb);
-					if (Varint.readUnsigned(bb) > KvinTuple.NANOS_MAX_VALUE) {
+					long time = Varint.readUnsigned(bb);
+					long nanos = Varint.readUnsigned(bb);
+					if (nanos > KvinTuple.NANOS_MAX_VALUE) {
 						break;
 					}
-					Varint.readUnsigned(bb);
+					long seqNr = Varint.readUnsigned(bb);
 					if (bb.position() > payloadEnd) {
 						break;
 					}
-					pending.add(new PendingRecord(new ItemWithContext(itemId, contextId), propertyId, entryStart));
+					pending.add(new PendingRecord(new ItemWithContext(itemId, contextId), propertyId, entryStart,
+							time, (int) nanos, (int) seqNr));
 					hasIdsState = true;
 					itemIdState = itemId;
 					contextIdState = contextId;
@@ -859,7 +934,7 @@ public class TableFile implements KvinRecordStore {
 	}
 
 
-	void addRange(ItemWithContext icp, long propertyId, int recordStart) {
+	void addRange(ItemWithContext icp, long propertyId, int recordStart, long time, int nanos, int seqNr) {
 		var itemDataList = items.computeIfAbsent(icp, k -> new ArrayList<>());
 		synchronized (itemDataList) {
 			ItemData itemData;
@@ -875,9 +950,7 @@ public class TableFile implements KvinRecordStore {
 					itemDataList.add(-index - 1, itemData);
 				}
 			}
-			synchronized (itemData.unsorted) {
-				itemData.unsorted.add(recordStart);
-			}
+			itemData.add(recordStart, time, nanos, seqNr);
 		}
 	}
 
@@ -910,13 +983,62 @@ public class TableFile implements KvinRecordStore {
 		}
 	}
 
+	/**
+	 * The offsets of the records of one series. All fields are guarded by the monitor of the
+	 * object.
+	 */
 	public static class ItemData {
+		private static final int[] NO_OFFSETS = new int[0];
+
 		final long propertyId;
-		final OffsetList unsorted = new OffsetList();
-		volatile OffsetList sorted;
+		/**
+		 * The first {@link #sortedSize} entries are in ascending order of time, nanoseconds and
+		 * sequence number. New records are appended in place, and the existing entries are never
+		 * changed, so that fetches can read them without the lock. A merge or a delete replaces
+		 * the array.
+		 */
+		int[] sorted = NO_OFFSETS;
+		int sortedSize;
+		// the key of the last sorted record
+		long lastTime;
+		int lastNanos;
+		int lastSeqNr;
+		/**
+		 * Records that are before the last sorted record, in the order in which they were written.
+		 */
+		final OffsetList unsorted = new OffsetList(0);
+		// changed whenever the sorted array is replaced, so that a merge outside the lock detects conflicts
+		int version;
 
 		ItemData(long propertyId) {
 			this.propertyId = propertyId;
+		}
+
+		/**
+		 * Appends the record to the sorted offsets if it is not before the last one, which is the
+		 * usual case, or adds it to the unsorted offsets.
+		 */
+		synchronized void add(int recordStart, long time, int nanos, int seqNr) {
+			if (sortedSize > 0 && compareKeys(time, nanos, seqNr, lastTime, lastNanos, lastSeqNr) < 0) {
+				unsorted.add(recordStart);
+				return;
+			}
+			if (sortedSize == sorted.length) {
+				sorted = Arrays.copyOf(sorted, sortedSize + (sortedSize >> 1) + 8);
+			}
+			sorted[sortedSize++] = recordStart;
+			lastTime = time;
+			lastNanos = nanos;
+			lastSeqNr = seqNr;
+		}
+
+		private static int compareKeys(long time, int nanos, int seqNr, long otherTime, int otherNanos,
+		                               int otherSeqNr) {
+			int c = Long.compare(time, otherTime);
+			if (c == 0) {
+				c = Integer.compare(nanos, otherNanos);
+			}
+			return c != 0 ? c : Integer.compare(seqNr, otherSeqNr);
 		}
 	}
 
@@ -924,17 +1046,11 @@ public class TableFile implements KvinRecordStore {
 	 * Growable primitive int list – stores one record-start offset per record.
 	 */
 	static final class OffsetList {
-		static final OffsetList EMPTY = new OffsetList(0);
-
 		int[] a;
 		int size;
 
-		OffsetList() {
-			this(8);
-		}
-
 		OffsetList(int capacity) {
-			a = new int[Math.max(1, capacity)];
+			a = new int[capacity];
 		}
 
 		void add(int v) {
@@ -944,23 +1060,16 @@ public class TableFile implements KvinRecordStore {
 			a[size++] = v;
 		}
 
-		void addAll(OffsetList other) {
-			for (int i = 0; i < other.size; i++) {
-				add(other.a[i]);
-			}
-		}
-
-		void replaceWith(OffsetList other) {
-			this.a = other.a;
-			this.size = other.size;
+		/**
+		 * Removes the first <code>count</code> entries.
+		 */
+		void removeFirst(int count) {
+			System.arraycopy(a, count, a, 0, size - count);
+			size -= count;
 		}
 
 		boolean isEmpty() {
 			return size == 0;
-		}
-
-		void clear() {
-			size = 0;
 		}
 	}
 }
