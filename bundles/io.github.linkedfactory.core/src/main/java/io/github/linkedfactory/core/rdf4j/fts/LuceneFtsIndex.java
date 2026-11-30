@@ -238,10 +238,13 @@ public class LuceneFtsIndex implements AutoCloseable {
 				}
 				if (termsEnum.seekExact(new BytesRef(subject))) {
 					PostingsEnum postings = termsEnum.postings(null, PostingsEnum.NONE);
-					int docId = postings.nextDoc();
-					if (docId != PostingsEnum.NO_MORE_DOCS && (liveDocs == null || liveDocs.get(docId))) {
-						Document doc = storedFields.document(docId);
-						result.put(subject, decodeEntries(doc.getValues(ENTRY_FIELD)));
+					int docId;
+					while ((docId = postings.nextDoc()) != PostingsEnum.NO_MORE_DOCS) {
+						if (liveDocs == null || liveDocs.get(docId)) {
+							Document doc = storedFields.document(docId);
+							result.put(subject, decodeEntries(doc.getValues(ENTRY_FIELD)));
+							break;
+						}
 					}
 				}
 			}
