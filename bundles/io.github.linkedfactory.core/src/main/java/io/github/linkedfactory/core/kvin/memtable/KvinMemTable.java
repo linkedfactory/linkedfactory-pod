@@ -53,6 +53,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -93,7 +94,8 @@ public class KvinMemTable implements Kvin {
 	static final int QUEUED_BATCHES = 2;
 	final Path path;
 	final TableFileSet tableFiles;
-	final ExecutorService executor = Executors.newSingleThreadExecutor();
+	// runs the writers of puts of several batches
+	final ExecutorService executor = Executors.newCachedThreadPool();
 	boolean async = true;
 	// the URI-ID mappings, and the own mappings unless they are external
 	final IdStore idStore;
@@ -101,6 +103,14 @@ public class KvinMemTable implements Kvin {
 
 	// whether each put and delete persists its entries before it returns
 	final boolean syncWrites;
+	// the number of puts and deletes whose entries are committed
+	private final AtomicLong committedWrites = new AtomicLong();
+	// guards syncedWrites and syncing, notified when a sync ends
+	private final Object syncLock = new Object();
+	// the number of puts and deletes whose entries are persisted
+	private long syncedWrites;
+	// whether a thread syncs the table files
+	private boolean syncing;
 
 	/**
 	 * Opens the store in the given directory, creating it if required. Written values are
@@ -397,10 +407,13 @@ public class KvinMemTable implements Kvin {
 
 	/**
 	 * Stores the tuples. If storing a record fails, the put stops and throws the failure.
-	 * The records stored before the failure are kept. Puts run one after another.
+	 * The records stored before the failure are kept. Puts of several threads look up their
+	 * IDs at the same time and append their records one batch at a time, see
+	 * {@link #ID_BATCH_SIZE}. With synced writes, one sync persists the records of all puts
+	 * that wait for it.
 	 * <p>
 	 * After the tuples are stored, the listeners are notified of the items with new IDs and of
-	 * each added value, outside of the lock of the put. After a failure, the listeners are only
+	 * each added value. After a failure, the listeners are only
 	 * notified of the items whose IDs were stored, and of no values.
 	 */
 	@Override
@@ -434,7 +447,7 @@ public class KvinMemTable implements Kvin {
 	 * writes its records itself. A put of several batches hands them to the writer thread, so
 	 * that the IDs of the next batch are looked up while the previous batch is written.
 	 */
-	private synchronized void store(Iterable<KvinTuple> tuples, List<KvinTuple> added, List<URI> newItems) {
+	private void store(Iterable<KvinTuple> tuples, List<KvinTuple> added, List<URI> newItems) {
 		Throwable failure = null;
 		List<URI> createdItems = new ArrayList<>();
 		BlockingQueue<List<KvinRecord>> batches = null;
@@ -486,17 +499,61 @@ public class KvinMemTable implements Kvin {
 		}
 		try {
 			// closes the group of the written records, also after a failure, so that they are kept
+			tableFiles.commit();
 			if (syncWrites) {
 				// the URI-ID mappings are already persisted
-				tableFiles.sync();
-			} else {
-				tableFiles.commit();
+				syncUpTo(committedWrites.incrementAndGet());
 			}
 		} catch (IOException | RuntimeException e) {
 			failure = addFailure(failure, e);
 		}
 		if (failure != null) {
 			throw unchecked(failure);
+		}
+	}
+
+	/**
+	 * Persists the entries of the table files up to the given committed write. A sync takes
+	 * the entries of all writes committed before it starts, so the writes that wait for a
+	 * running sync are persisted together by the next one, which one of them runs.
+	 */
+	private void syncUpTo(long write) throws IOException {
+		boolean interrupted = false;
+		try {
+			long committed;
+			synchronized (syncLock) {
+				while (syncing && syncedWrites < write) {
+					try {
+						syncLock.wait();
+					} catch (InterruptedException e) {
+						interrupted = true;
+					}
+				}
+				if (syncedWrites >= write) {
+					return;
+				}
+				syncing = true;
+				committed = committedWrites.get();
+			}
+			// outside the lock, so that the writes persisted by the previous sync can return meanwhile
+			boolean synced = false;
+			try {
+				tableFiles.sync();
+				synced = true;
+			} finally {
+				synchronized (syncLock) {
+					syncing = false;
+					if (synced) {
+						syncedWrites = Math.max(syncedWrites, committed);
+					}
+					// after a failure, one of the waiting writes syncs again
+					syncLock.notifyAll();
+				}
+			}
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
 		}
 	}
 
@@ -528,7 +585,8 @@ public class KvinMemTable implements Kvin {
 	private <T> T synced(T deleted) {
 		if (syncWrites) {
 			try {
-				tableFiles.sync();
+				// each table file commits its tombstone
+				syncUpTo(committedWrites.incrementAndGet());
 			} catch (IOException e) {
 				throw new UncheckedIOException(e);
 			}

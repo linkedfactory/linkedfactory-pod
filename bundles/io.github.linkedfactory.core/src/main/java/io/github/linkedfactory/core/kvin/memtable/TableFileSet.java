@@ -94,15 +94,28 @@ public class TableFileSet implements KvinRecordStore {
 
 	/**
 	 * Persists the entries written to all files since the last sync, and the directory entries
-	 * of new files.
+	 * of new files. Records can be appended while the sync waits for the disk.
 	 */
-	public synchronized void sync() throws IOException {
-		for (TableFile file : files) {
-			file.sync();
-		}
-		if (directoryChanged) {
-			syncDirectory(directory);
+	public void sync() throws IOException {
+		boolean syncDirectory;
+		synchronized (this) {
+			syncDirectory = directoryChanged;
 			directoryChanged = false;
+		}
+		try {
+			for (TableFile file : files) {
+				file.sync();
+			}
+			if (syncDirectory) {
+				syncDirectory(directory);
+			}
+		} catch (IOException | RuntimeException e) {
+			if (syncDirectory) {
+				synchronized (this) {
+					directoryChanged = true;
+				}
+			}
+			throw e;
 		}
 	}
 

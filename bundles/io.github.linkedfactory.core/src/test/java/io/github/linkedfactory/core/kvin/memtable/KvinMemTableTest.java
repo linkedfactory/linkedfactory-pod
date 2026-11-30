@@ -617,6 +617,71 @@ public class KvinMemTableTest {
 		assertEquals(0, unsyncedBytes());
 	}
 
+	/**
+	 * Makes each sync slow, so that puts wait for it, and records where the last record of each
+	 * thread ends.
+	 */
+	static class SlowSyncTableFileSet extends TableFileSet {
+		final java.util.concurrent.atomic.AtomicInteger syncs = new java.util.concurrent.atomic.AtomicInteger();
+		final ThreadLocal<Integer> appendedEnd = new ThreadLocal<>();
+
+		SlowSyncTableFileSet(Path directory) throws IOException {
+			super(directory);
+		}
+
+		@Override
+		synchronized void put(KvinRecord record) throws IOException {
+			super.put(record);
+			appendedEnd.set((int) files.get(files.size() - 1).length());
+		}
+
+		@Override
+		public void sync() throws IOException {
+			syncs.incrementAndGet();
+			try {
+				Thread.sleep(20);
+			} catch (InterruptedException e) {
+				throw new java.io.InterruptedIOException();
+			}
+			super.sync();
+		}
+	}
+
+	@Test(timeout = 60_000)
+	public void persistsConcurrentSyncedPutsWithSharedSyncs() throws Exception {
+		store.close();
+		SlowSyncTableFileSet[] tableFiles = new SlowSyncTableFileSet[1];
+		store = new KvinMemTable(directory, true, null, path -> tableFiles[0] = new SlowSyncTableFileSet(path));
+		int threads = 4;
+		int puts = 10;
+		ExecutorService executor = Executors.newFixedThreadPool(threads);
+		try {
+			List<Future<?>> futures = new ArrayList<>();
+			for (int t = 0; t < threads; t++) {
+				URI threadItem = URIs.createURI("http://example.org/thread" + t);
+				futures.add(executor.submit(() -> {
+					for (int i = 1; i <= puts; i++) {
+						store.put(new KvinTuple(contextA, threadItem, property, i, 0, i));
+						// the put returns only after its record is persisted
+						TableFile file = store.tableFiles.getFiles().get(0);
+						assertTrue(file.syncedPosition() >= tableFiles[0].appendedEnd.get());
+					}
+					return null;
+				}));
+			}
+			for (Future<?> future : futures) {
+				future.get();
+			}
+		} finally {
+			executor.shutdown();
+		}
+		for (int t = 0; t < threads; t++) {
+			assertEquals(puts, count(URIs.createURI("http://example.org/thread" + t), contextA));
+		}
+		// the puts that wait for a sync share the next one
+		assertTrue("Syncs: " + tableFiles[0].syncs.get(), tableFiles[0].syncs.get() <= threads * puts * 3 / 4);
+	}
+
 	@Test
 	public void closesTheGroupOfEachPut() throws IOException {
 		store.put(tuples(contextA, 100));

@@ -185,7 +185,7 @@ A tiered store writes new values to a hot store and moves them to an Iceberg arc
 |Optional, only with `hotStore` `memtable`. Size in bytes at which the hot store is archived, such as `268435456` for 256 MB. New values then go to an empty hot store; if it is full as well before the archival ends, writes wait for the archival. Default: no limit.
 
 |`hotStoreSyncWrites`
-|Optional, only with `hotStore` `memtable`. `true` persists the values of each write before the write returns, so that they survive a crash of the operating system or a power loss. Each write then waits for the disk, so write values in batches. Default: `false`, which leaves persisting to the operating system, as for `leveldb`: values survive a crash of Pod, but not necessarily a crash of the operating system.
+|Optional, only with `hotStore` `memtable`. `true` persists the values of each write before the write returns, so that they survive a crash of the operating system or a power loss. Each write then waits for the disk, so write values in batches. Writes that run at the same time share one wait. Default: `false`, which leaves persisting to the operating system, as for `leveldb`: values survive a crash of Pod, but not necessarily a crash of the operating system.
 
 |`retentionPeriod`
 |Optional. After each archival run, archived values that are older than this period are removed.

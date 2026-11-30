@@ -710,20 +710,42 @@ public class TableFile implements KvinRecordStore {
 
 	/**
 	 * Closes the current group and persists the entries written since the last sync, and the
-	 * length of the file if it changed.
+	 * length of the file if it changed. Entries can be written while the sync waits for the
+	 * disk; they are persisted by the next sync.
 	 */
-	public synchronized void sync() throws IOException {
-		ensureOpen();
-		commit();
-		int position = buffer.position();
-		if (position > syncedPosition) {
-			buffer.force(syncedPosition, position - syncedPosition);
+	public void sync() throws IOException {
+		MappedByteBuffer mapping;
+		int from;
+		int to;
+		boolean syncLength;
+		synchronized (this) {
+			ensureOpen();
+			commit();
+			mapping = buffer;
+			from = syncedPosition;
+			to = buffer.position();
+			syncLength = !lengthSynced;
 		}
-		if (!lengthSynced) {
-			channel.force(true);
-			lengthSynced = true;
+		// prevents that close unmaps the buffer while it is forced
+		mappingLock.readLock().lock();
+		try {
+			ensureOpen();
+			if (to > from) {
+				mapping.force(from, to - from);
+			}
+			if (syncLength) {
+				channel.force(true);
+			}
+		} finally {
+			mappingLock.readLock().unlock();
 		}
-		syncedPosition = position;
+		synchronized (this) {
+			syncedPosition = Math.max(syncedPosition, to);
+			// unless the file grew in the meantime, which maps it again
+			if (syncLength && mapping == buffer) {
+				lengthSynced = true;
+			}
+		}
 	}
 
 	/**
@@ -731,6 +753,13 @@ public class TableFile implements KvinRecordStore {
 	 */
 	synchronized int uncommittedBytes() {
 		return buffer.position() - groupStart;
+	}
+
+	/**
+	 * The position up to which the entries are persisted by {@link #sync()}, for tests.
+	 */
+	synchronized int syncedPosition() {
+		return syncedPosition;
 	}
 
 	/**
