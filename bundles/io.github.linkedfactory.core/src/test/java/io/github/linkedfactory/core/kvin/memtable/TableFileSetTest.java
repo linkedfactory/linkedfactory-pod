@@ -15,6 +15,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -81,6 +82,29 @@ public class TableFileSetTest {
 			set.put(record(CTX, ITEM, PROPERTY, 4, 0, "d"), record(CTX, ITEM, PROPERTY, 5, 0, "e"));
 			assertEquals(3, set.getFiles().size());
 			assertEquals(List.of("e", "d", "c", "b", "a"), values(set.fetch(ITEM, PROPERTY, CTX, 10).toList()));
+		}
+	}
+
+	@Test
+	public void putAndCommitClosesTheGroupAlsoAfterAFailure() throws IOException {
+		try (TableFileSet set = new TableFileSet(directory) {
+			@Override
+			synchronized void put(KvinRecord record) throws IOException {
+				if (record.time() == 3) {
+					throw new IOException("Disk full");
+				}
+				super.put(record);
+			}
+		}) {
+			set.putAndCommit(List.of(record(CTX, ITEM, PROPERTY, 1, 0, "a")));
+			assertEquals(0, set.getFiles().get(0).uncommittedBytes());
+
+			assertThrows(java.io.UncheckedIOException.class, () -> set.putAndCommit(List.of(
+					record(CTX, ITEM, PROPERTY, 2, 0, "b"), record(CTX, ITEM, PROPERTY, 3, 0, "c"))));
+			assertEquals(0, set.getFiles().get(0).uncommittedBytes());
+		}
+		try (TableFileSet set = new TableFileSet(directory)) {
+			assertEquals(List.of("b", "a"), values(set.fetch(ITEM, PROPERTY, CTX, 10).toList()));
 		}
 	}
 

@@ -452,6 +452,8 @@ public class KvinMemTable implements Kvin {
 		List<URI> createdItems = new ArrayList<>();
 		BlockingQueue<List<KvinRecord>> batches = null;
 		Future<Void> writer = null;
+		// whether the records are appended and committed with one lock of the table files
+		boolean committed = false;
 		try {
 			Iterator<KvinTuple> it = tuples.iterator();
 			List<KvinTuple> batch = new ArrayList<>();
@@ -465,8 +467,11 @@ public class KvinMemTable implements Kvin {
 					batch.add(tuple);
 				}
 				List<KvinRecord> records = records(batch, createdItems);
-				if (writer == null && (!async || !it.hasNext())) {
+				if (writer == null && !async) {
 					tableFiles.put(records);
+				} else if (writer == null && !it.hasNext()) {
+					tableFiles.putAndCommit(records);
+					committed = true;
 				} else {
 					if (writer == null) {
 						BlockingQueue<List<KvinRecord>> queue = new ArrayBlockingQueue<>(QUEUED_BATCHES);
@@ -498,8 +503,10 @@ public class KvinMemTable implements Kvin {
 			}
 		}
 		try {
-			// closes the group of the written records, also after a failure, so that they are kept
-			tableFiles.commit();
+			if (!committed) {
+				// closes the group of the written records, also after a failure, so that they are kept
+				tableFiles.commit();
+			}
 			if (syncWrites) {
 				// the URI-ID mappings are already persisted
 				syncUpTo(committedWrites.incrementAndGet());

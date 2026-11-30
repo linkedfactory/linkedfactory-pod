@@ -155,6 +155,25 @@ public class TableFileSet implements KvinRecordStore {
 	}
 
 	/**
+	 * Appends the records and closes their group with one lock, see {@link TableFile#commit()}.
+	 * The group is also closed if appending fails, so that the records appended before are kept.
+	 */
+	public synchronized void putAndCommit(Iterable<KvinRecord> records) {
+		try {
+			put(records);
+		} finally {
+			if (!files.isEmpty()) {
+				try {
+					// a full file is committed when the next one is started, so only the newest has an open group
+					files.get(files.size() - 1).commit();
+				} catch (IOException e) {
+					throw new UncheckedIOException(e);
+				}
+			}
+		}
+	}
+
+	/**
 	 * Appends a record to the newest table file and starts a new file if required.
 	 */
 	synchronized void put(KvinRecord record) throws IOException {

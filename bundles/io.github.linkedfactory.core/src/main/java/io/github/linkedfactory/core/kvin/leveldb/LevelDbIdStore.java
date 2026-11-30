@@ -209,7 +209,17 @@ public final class LevelDbIdStore implements IdStore, AutoCloseable {
 	 * operating system might write them to disk only much later.
 	 */
 	@Override
-	public synchronized void flush() {
+	public void flush() {
+		// without the lock, as most puts create no IDs; the IDs are removed after they are written
+		if (pendingIds.isEmpty()) {
+			return;
+		}
+		synchronized (this) {
+			flushPending();
+		}
+	}
+
+	private void flushPending() {
 		if (pendingKeys.isEmpty()) {
 			return;
 		}
