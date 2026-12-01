@@ -543,6 +543,114 @@ public class IcebergPartitioningTest {
 		}
 	}
 
+	/**
+	 * Returns sorted records of the items in [firstItem, lastItem], each with values at the
+	 * times count to 1.
+	 */
+	private static List<KvinRecord> itemRecords(long firstItem, long lastItem, int count) {
+		List<KvinRecord> records = new ArrayList<>();
+		for (long item = firstItem; item <= lastItem; item++) {
+			for (long property = 1; property <= 2; property++) {
+				for (long time = count; time > 0; time--) {
+					records.add(new KvinRecord(0, item, property, time, 0, (double) (item * 1000 + time)));
+				}
+			}
+		}
+		return records;
+	}
+
+	private static int timePages(DataFile file) throws Exception {
+		try (var reader = org.apache.parquet.hadoop.ParquetFileReader.open(
+				new org.apache.parquet.io.LocalInputFile(Path.of(file.location())))) {
+			int pages = 0;
+			for (var block : reader.getFooter().getBlocks()) {
+				for (var column : block.getColumns()) {
+					if (column.getPath().toDotString().equals("time")) {
+						var offsets = reader.readOffsetIndex(column);
+						assertTrue("the offset index is kept", offsets != null);
+						pages += offsets.getPageCount();
+					}
+				}
+			}
+			return pages;
+		}
+	}
+
+	@Test
+	public void appendSortedConcatenatesTheFilesOfThePartsWithTheirPageIndexes() throws Exception {
+		List<List<KvinRecord>> parts = List.of(itemRecords(1, 3, 5000), itemRecords(4, 6, 5000), itemRecords(7, 9, 5000));
+		int separatePages = 0;
+		try (var store = new IcebergRecordStore(root().resolve("separate").toString())) {
+			for (List<KvinRecord> part : parts) {
+				store.appendSorted(part);
+			}
+		}
+		Table separate = new HadoopTables(new Configuration()).load(root().resolve("separate/iceberg").toString());
+		try (var tasks = separate.newScan().planFiles()) {
+			for (var task : tasks) {
+				separatePages += timePages(task.file());
+			}
+		}
+
+		try (var store = new IcebergRecordStore(root().toString())) {
+			store.appendSorted(parts);
+			List<DataFile> files = files();
+			assertEquals("the files of the parts are concatenated", 1, files.size());
+			DataFile file = files.getFirst();
+			assertEquals(90_000, file.recordCount());
+			assertEquals("the pages of the parts are kept", separatePages, timePages(file));
+			assertValidFiles();
+			// the bounds of the statistics cover all parts
+			try (var tasks = table().newScan().includeColumnStats().planFiles()) {
+				file = tasks.iterator().next().file();
+			}
+			assertEquals(1L, (long) org.apache.iceberg.types.Conversions.<Long>fromByteBuffer(
+					org.apache.iceberg.types.Types.LongType.get(), file.lowerBounds().get(1)));
+			assertEquals(9L, (long) org.apache.iceberg.types.Conversions.<Long>fromByteBuffer(
+					org.apache.iceberg.types.Types.LongType.get(), file.upperBounds().get(1)));
+
+			for (long item : List.of(1L, 5L, 9L)) {
+				List<KvinRecord> series;
+				try (var rows = store.fetch(item, 2L, 0L, 0)) {
+					series = rows.toList();
+				}
+				assertEquals(5000, series.size());
+				assertEquals(item * 1000 + 5000.0, series.getFirst().value());
+				try (var rows = store.fetch(List.of(item), List.of(2L), 0L, 2000, 1001, 0, 0, null)) {
+					assertEquals(1000, rows.toList().size());
+				}
+				// the first value of each series is marked in the concatenated file
+				try (var properties = store.properties(item, 0L)) {
+					assertEquals(List.of(1L, 2L), properties.toList());
+				}
+			}
+		}
+	}
+
+	@Test
+	public void appendSortedKeepsTheFilesOfPartsThatAreNotInOrder() throws Exception {
+		try (var store = new IcebergRecordStore(root().toString())) {
+			store.appendSorted(List.of(itemRecords(4, 6, 100), itemRecords(1, 3, 100)));
+			assertEquals(2, files().size());
+			assertValidFiles();
+			try (var rows = store.fetch(2, 1L, 0L, 0)) {
+				assertEquals(100, rows.toList().size());
+			}
+		}
+	}
+
+	@Test
+	public void appendSortedConcatenatesFilesOnlyUpToTheTargetSize() throws Exception {
+		try (var store = new IcebergRecordStore(root().toString())) {
+			// every row is larger than the target size, so no file is concatenated with another
+			table().updateProperties().set("write.target-file-size-bytes", "1").commit();
+			store.appendSorted(List.of(itemRecords(1, 1, 10), itemRecords(2, 2, 10)));
+			List<DataFile> files = files();
+			assertEquals(40, files.size());
+			assertTrue(files.stream().allMatch(file -> file.recordCount() == 1));
+		}
+	}
+
 	@Test
 	public void appendSortedCommitsNoPartIfOnePartFails() throws Exception {
 		try (var store = new IcebergRecordStore(root().toString())) {
