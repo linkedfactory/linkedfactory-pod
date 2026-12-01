@@ -377,6 +377,8 @@ Data files that no remaining snapshot references are then deleted from disk.
 Snapshots of branches, and as many snapshots as the table property `history.expire.min-snapshots-to-keep` requires, are kept.
 `expireSnapshots()` of `IcebergRecordStore` expires snapshots without removing values.
 `cleanUp()` of `KvinIceberg` also expires the snapshots of the URI-ID tables in the same way, with the properties of these tables; `expireSnapshots()` of `IcebergIdStore` does this alone.
+The URI-ID tables set `history.expire.max-snapshot-age-ms` to one minute, as every flush of new mappings adds a snapshot and each commit and each lookup after a commit reads the metadata with all snapshots; a value that is already set is kept.
+When a URI-ID table has more than 100 snapshots, the store also expires them after a compaction, at most every 10 seconds; this deletes a file that a compaction replaced only when the snapshot of that compaction expires.
 The current snapshot of a URI-ID table always has all mappings, so the expiry only deletes files that compactions replaced.
 
 `delete(context)` removes all values of a context in one commit.

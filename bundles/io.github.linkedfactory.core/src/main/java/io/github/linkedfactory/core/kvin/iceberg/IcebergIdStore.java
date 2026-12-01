@@ -125,12 +125,24 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	// small row groups, so that the ID statistics and the Bloom filters of the URIs skip most of a file
 	static final long ID_ROW_GROUP_SIZE = 1024 * 1024;
 	/*
+	 * Snapshots of the ID tables expire one minute after they were replaced. The tables only
+	 * grow, so old snapshots are only needed by reads that started on them. Every flush adds a
+	 * snapshot, and each commit and each lookup after a commit reads the metadata with all of
+	 * them, so that keeping them for days made flushes and lookups slower with each flush.
+	 */
+	static final long ID_SNAPSHOT_MAX_AGE_MS = 60_000;
+	// the number of snapshots of an ID table above which the compaction thread expires old ones
+	static final int ID_SNAPSHOTS_BEFORE_EXPIRY = 100;
+	// the compaction thread expires the snapshots of an ID table at most once in this time
+	static final long ID_EXPIRY_INTERVAL_MS = 10_000;
+	/*
 	 * Each commit writes a new metadata file with all snapshots, so that the metadata files
 	 * would grow quadratically with the number of flushes. Only the latest versions are kept,
 	 * see deleteRemovedMetadataFiles. A table property that is set keeps its value.
 	 */
 	static final Map<String, String> METADATA_PROPERTIES = Map.of(
-			TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "10");
+			TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "10",
+			TableProperties.MAX_SNAPSHOT_AGE_MS, Long.toString(ID_SNAPSHOT_MAX_AGE_MS));
 	/*
 	 * The false positive rate of the Bloom filters for one URI. A lookup checks the URIs of a
 	 * batch at once and reads a row group if one of them passes the filter, so that a rate of
@@ -615,6 +627,17 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 							log.error("Compacting the Iceberg ID table {} failed; its mappings are unchanged",
 									idTable.name, e);
 						}
+						try {
+							long now = System.currentTimeMillis();
+							if (now - idTable.lastExpiry >= ID_EXPIRY_INTERVAL_MS
+									&& idTable.snapshotCount() > ID_SNAPSHOTS_BEFORE_EXPIRY) {
+								idTable.lastExpiry = now;
+								// reads only the expired snapshots, as there may be many of the last minute
+								expire(idTable, true);
+							}
+						} catch (RuntimeException e) {
+							log.warn("Expiring snapshots of the Iceberg ID table {} failed", idTable.name, e);
+						}
 					}
 				});
 			} catch (RejectedExecutionException e) {
@@ -651,18 +674,34 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		return runInCompactor(() -> {
 			int expired = 0;
 			for (IdTable idTable : ids) {
-				Table table = idTable.compactionTable;
-				table.refresh();
-				int[] count = {0};
-				commitAndDeleteOldMetadata(table, () -> count[0] = SnapshotExpiry.expireReplacedBefore(table,
-						SnapshotExpiry.replacedBefore(table), table.io()::deleteFile).size());
-				expired += count[0];
+				expired += expire(idTable, false);
 			}
 			if (expired > 0) {
 				log.info("Expired {} snapshots of the Iceberg ID tables at {}", expired, root);
 			}
 			return expired;
 		});
+	}
+
+	/**
+	 * Expires the snapshots of the table that were replaced longer ago than the table property
+	 * {@code history.expire.max-snapshot-age-ms}, and deletes the files that only they reference.
+	 * Runs in the compaction thread; commits like the appends of this JVM, one at a time.
+	 *
+	 * @param incremental whether to use the incremental cleanup, see
+	 *                    {@link SnapshotExpiry#expireReplacedBefore(Table, long, java.util.function.Consumer, boolean)}
+	 * @return the number of expired snapshots
+	 */
+	private int expire(IdTable idTable, boolean incremental) {
+		Table table = idTable.compactionTable;
+		int[] count = {0};
+		synchronized (coordinator.commits) {
+			table.refresh();
+			commitAndDeleteOldMetadata(table, () -> count[0] = SnapshotExpiry.expireReplacedBefore(table,
+					SnapshotExpiry.replacedBefore(table), table.io()::deleteFile, incremental).size());
+		}
+		log.debug("Expired {} snapshots of the Iceberg ID table {}", count[0], idTable.name);
+		return count[0];
 	}
 
 	/**
@@ -801,6 +840,8 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		final String name;
 		final Table table;
 		final Table compactionTable;
+		// when the compaction thread last expired snapshots of the table
+		long lastExpiry;
 		// the table of the appends, which the flushing thread uses without the monitor
 		final Table appendTable;
 
@@ -1258,6 +1299,18 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			if (nextIdInitialized) {
 				nextIdSnapshot = snapshot.snapshotId();
 			}
+		}
+
+		/**
+		 * Returns the number of snapshots of the table, for the compaction thread.
+		 */
+		int snapshotCount() {
+			compactionTable.refresh();
+			int count = 0;
+			for (Snapshot ignored : compactionTable.snapshots()) {
+				count++;
+			}
+			return count;
 		}
 
 		/**

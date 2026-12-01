@@ -37,6 +37,17 @@ final class SnapshotExpiry {
 	 * @return the expired snapshots
 	 */
 	static List<Snapshot> expireReplacedBefore(Table table, long time, Consumer<String> deleteFile) {
+		return expireReplacedBefore(table, time, deleteFile, false);
+	}
+
+	/**
+	 * Expires snapshots like {@link #expireReplacedBefore(Table, long, Consumer)}. With
+	 * {@code incremental}, Iceberg's incremental cleanup deletes the files: it reads only the
+	 * expired snapshots, but deletes a file that a rewrite removed only when the snapshot of
+	 * that rewrite expires. Otherwise, the cleanup reads all remaining snapshots and deletes
+	 * every file that they do not reach.
+	 */
+	static List<Snapshot> expireReplacedBefore(Table table, long time, Consumer<String> deleteFile, boolean incremental) {
 		table.refresh();
 		// the snapshot that was current at the given time; all older snapshots were replaced before
 		Snapshot currentAtTime = null;
@@ -65,7 +76,9 @@ final class SnapshotExpiry {
 		 * would stay until a later expiry.
 		 */
 		ExpireSnapshots expire = table.expireSnapshots().expireOlderThan(olderThan).deleteWith(deleteFile::accept);
-		expired.forEach(snapshot -> expire.expireSnapshotId(snapshot.snapshotId()));
+		if (!incremental) {
+			expired.forEach(snapshot -> expire.expireSnapshotId(snapshot.snapshotId()));
+		}
 		expire.commit();
 		return expired;
 	}
