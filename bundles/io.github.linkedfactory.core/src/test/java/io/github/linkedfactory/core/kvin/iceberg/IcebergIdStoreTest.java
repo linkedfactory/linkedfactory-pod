@@ -278,6 +278,41 @@ public class IcebergIdStoreTest {
 	}
 
 	@Test
+	public void expiresSnapshotsOfTheIdTablesAfterOneMinuteByDefault() throws Exception {
+		assertEquals(Long.toString(IcebergIdStore.ID_SNAPSHOT_MAX_AGE_MS),
+				table("items").properties().get(org.apache.iceberg.TableProperties.MAX_SNAPSHOT_AGE_MS));
+		store.close();
+		var table = table("items");
+		table.updateProperties().remove(org.apache.iceberg.TableProperties.MAX_SNAPSHOT_AGE_MS).commit();
+		table("contexts").updateProperties().set(org.apache.iceberg.TableProperties.MAX_SNAPSHOT_AGE_MS, "5000").commit();
+
+		store = new IcebergIdStore(directory.toString());
+		// tables of earlier versions get the default; a property that is set keeps its value
+		assertEquals(Long.toString(IcebergIdStore.ID_SNAPSHOT_MAX_AGE_MS),
+				table("items").properties().get(org.apache.iceberg.TableProperties.MAX_SNAPSHOT_AGE_MS));
+		assertEquals("5000", table("contexts").properties().get(org.apache.iceberg.TableProperties.MAX_SNAPSHOT_AGE_MS));
+	}
+
+	@Test
+	public void expiresOldSnapshotsWhenATableHasMany() throws Exception {
+		store.close();
+		// every replaced snapshot is old enough to expire
+		table("items").updateProperties().set(org.apache.iceberg.TableProperties.MAX_SNAPSHOT_AGE_MS, "0").commit();
+		store = new IcebergIdStore(directory.toString());
+
+		int flushes = IcebergIdStore.ID_SNAPSHOTS_BEFORE_EXPIRY + 50;
+		List<URI> uris = flushOneItemEach("expiry", flushes);
+		store.awaitCompaction();
+		long snapshots = java.util.stream.StreamSupport.stream(table("items").snapshots().spliterator(), false).count();
+		assertTrue("snapshots: " + snapshots, snapshots <= IcebergIdStore.ID_SNAPSHOTS_BEFORE_EXPIRY + 1);
+
+		// the files of the remaining snapshots are kept
+		store.close();
+		store = new IcebergIdStore(directory.toString());
+		assertEquals(uris.size(), store.getIds(uris, IdKind.ITEM, false).size());
+	}
+
+	@Test
 	public void turnsOffTheDeletionOfOldMetadataFilesByIceberg() throws Exception {
 		store.close();
 		var table = table("items");
