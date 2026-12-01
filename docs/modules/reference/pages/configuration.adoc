@@ -308,6 +308,7 @@ After a crash of the operating system, a memtable hot store keeps the writes up 
 Writes larger than 64 KB are kept in parts of 64 KB.
 With a maximum hot store size in bytes, a `HotStore.MEMTABLE` store is also archived when it reaches that size; LevelDB hot stores are archived only at the archive interval.
 While a full hot store is archived, new values go to an empty one.
+A memtable hot store that uses the URI-ID store of the archive hands its records to the archive with their IDs, without resolving their URIs; hot stores with their own URI-ID mappings and LevelDB hot stores are read by URI.
 A memtable hot store is archived in one thread per 16 MiB of its size; the number of threads is at most four and at most the number of processors minus two, but at least one, and each thread writes its own data files.
 If that one is also full before the archival ends, writes wait until the archival ends, so the hot stores hold at most about twice the maximum size.
 After a failed archival, writes do not wait, and a full hot store starts the next archival one minute later at the earliest.
@@ -466,6 +467,7 @@ Each batch is physically sorted in that order, and new data files record its sor
 `IcebergRecordStore.appendSorted(parts)` writes a list of such parts, each in its own thread and to its own data files, and commits the files of all parts in one append; if one part fails, it commits nothing.
 `KvinIceberg.appendSeries(source, series)` appends all values of the given series of another `Kvin` store in this order, fetching one series at a time.
 `KvinIceberg.appendSeries(source, series, parts)` splits the series into the given number of ranges with about the same number of series, and fetches and writes the ranges in parallel.
+`KvinIceberg.appendRecords(parts)` appends records that already have the IDs of the store's URI-ID store, in parts that are each in this order, and writes the parts in parallel.
 Opening an existing store updates the table's default sort order if needed, without rewriting or relabeling old files.
 Sorted data and column statistics support scan pruning; sort-order metadata alone does not guarantee faster searches or globally ordered query results.
 

@@ -2,6 +2,7 @@ package io.github.linkedfactory.core.kvin.tiered;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
+import io.github.linkedfactory.core.kvin.records.KvinRecord;
 import io.github.linkedfactory.core.kvin.ids.IdStore;
 import io.github.linkedfactory.core.kvin.memtable.KvinMemTable;
 import net.enilink.commons.iterator.IExtendedIterator;
@@ -9,6 +10,7 @@ import net.enilink.commons.iterator.NiceIterator;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.List;
 import java.util.NoSuchElementException;
 
 /**
@@ -65,6 +67,17 @@ public interface HotStore extends Kvin {
 	 * property follow one another, newest first.
 	 */
 	IExtendedIterator<KvinTuple> fetchAll();
+
+	/**
+	 * Returns all values of the store as records with the IDs of {@link #sharedIdStore()},
+	 * ordered like {@link io.github.linkedfactory.core.kvin.records.KvinRecord#compareTo}, and
+	 * split into at most the given number of parts of contiguous series that may be read in
+	 * parallel. Returns null if the store has no such records, for example because it has its
+	 * own URI-ID mappings; its values are then read with {@link #fetchAll()}.
+	 */
+	default List<IExtendedIterator<KvinRecord>> fetchAllRecords(int parts) {
+		return null;
+	}
 
 	/**
 	 * Returns the newest value of each series of context, item and property. By default, the

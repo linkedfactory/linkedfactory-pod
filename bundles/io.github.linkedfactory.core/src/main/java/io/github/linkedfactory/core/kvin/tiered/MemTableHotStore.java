@@ -1,5 +1,9 @@
 package io.github.linkedfactory.core.kvin.tiered;
 
+import io.github.linkedfactory.core.kvin.records.KvinRecord;
+import net.enilink.commons.iterator.IExtendedIterator;
+import java.util.List;
+
 import io.github.linkedfactory.core.kvin.ids.IdStore;
 import io.github.linkedfactory.core.kvin.memtable.KvinMemTable;
 
@@ -28,5 +32,11 @@ final class MemTableHotStore extends KvinMemTable implements HotStore {
 	@Override
 	public IdStore sharedIdStore() {
 		return sharedIds;
+	}
+
+	@Override
+	public List<IExtendedIterator<KvinRecord>> fetchAllRecords(int parts) {
+		// the records of a store with own mappings have other IDs than the archive
+		return sharedIds == null ? null : super.fetchAllRecords(parts);
 	}
 }

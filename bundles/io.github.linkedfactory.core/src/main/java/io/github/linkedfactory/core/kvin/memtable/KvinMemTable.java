@@ -802,6 +802,37 @@ public class KvinMemTable implements Kvin {
 	}
 
 	/**
+	 * Returns all values of the store as records with the IDs of the store's ID store, in the
+	 * order of {@link #fetchAll()}, split into at most the given number of parts, see
+	 * {@link TableFileSet#fetchAll(int)}. The values of the records are decoded, as in
+	 * {@link #fetchAll()}. The parts may be read in parallel; each must be closed.
+	 */
+	public List<IExtendedIterator<KvinRecord>> fetchAllRecords(int parts) {
+		List<IExtendedIterator<KvinRecord>> result = new ArrayList<>();
+		for (IExtendedIterator<KvinRecord> records : tableFiles.fetchAll(parts)) {
+			result.add(new NiceIterator<>() {
+				@Override
+				public boolean hasNext() {
+					return records.hasNext();
+				}
+
+				@Override
+				public KvinRecord next() {
+					KvinRecord r = records.next();
+					return new KvinRecord(r.contextId(), r.itemId(), r.propertyId(), r.time(), r.nanos(), r.seqNr(),
+							decodeValue(r.value()));
+				}
+
+				@Override
+				public void close() {
+					records.close();
+				}
+			});
+		}
+		return result;
+	}
+
+	/**
 	 * Returns the newest value of each series of context, item and property, in the order of
 	 * {@link #fetchAll()}.
 	 */

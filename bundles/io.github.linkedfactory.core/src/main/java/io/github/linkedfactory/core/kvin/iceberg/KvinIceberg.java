@@ -209,6 +209,25 @@ public class KvinIceberg implements Kvin {
 		}
 	}
 
+	/**
+	 * Appends records whose IDs are those of the ID store of this store, for example the
+	 * records of a store that is archived and uses the same ID store. Each part must be ordered
+	 * like {@link KvinRecord#compareTo(KvinRecord)}; the values of each series must be in one
+	 * part. With an {@link IcebergRecordStore}, the parts are written in parallel, see
+	 * {@link IcebergRecordStore#appendSorted(List)}; other record stores store them one after
+	 * another.
+	 */
+	public synchronized void appendRecords(List<? extends Iterable<KvinRecord>> parts) {
+		if (parts.isEmpty()) {
+			return;
+		}
+		if (recordStore instanceof IcebergRecordStore iceberg) {
+			iceberg.appendSorted(parts);
+		} else {
+			parts.forEach(recordStore::put);
+		}
+	}
+
 	private record Series(long contextId, long itemId, long propertyId, URI context, URI item, URI property) {
 	}
 

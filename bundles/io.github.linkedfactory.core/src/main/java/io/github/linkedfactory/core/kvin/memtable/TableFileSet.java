@@ -226,7 +226,7 @@ public class TableFileSet implements KvinRecordStore {
 	 * newest file is returned. The files are merged one item at a time.
 	 */
 	public IExtendedIterator<KvinRecord> fetchAll() {
-		return fetchAll(Long.MAX_VALUE);
+		return fetchLimited(Long.MAX_VALUE);
 	}
 
 	/**
@@ -234,16 +234,50 @@ public class TableFileSet implements KvinRecordStore {
 	 * {@link #fetchAll()}.
 	 */
 	public IExtendedIterator<KvinRecord> fetchLatest() {
-		return fetchAll(1);
+		return fetchLimited(1);
 	}
 
-	private IExtendedIterator<KvinRecord> fetchAll(long limitPerSeries) {
+	/**
+	 * Returns all records like {@link #fetchAll()}, split into at most the given number of
+	 * parts. Each part has the records of a contiguous range of items, and the parts have about
+	 * the same number of items. The parts may be read in parallel.
+	 */
+	public List<IExtendedIterator<KvinRecord>> fetchAll(int parts) {
+		if (parts < 1) {
+			throw new IllegalArgumentException("The number of parts must be positive: " + parts);
+		}
 		List<TableFile> snapshot = new ArrayList<>(files);
+		List<TableFile.ItemWithContext> keys = new ArrayList<>(keys(snapshot));
+		int count = Math.max(1, Math.min(parts, keys.size()));
+		List<IExtendedIterator<KvinRecord>> result = new ArrayList<>(count);
+		for (int part = 0; part < count; part++) {
+			List<TableFile.ItemWithContext> range = keys.subList(part * keys.size() / count, (part + 1) * keys.size() / count);
+			result.add(fetchAll(snapshot, range.iterator(), Long.MAX_VALUE));
+		}
+		return result;
+	}
+
+	private IExtendedIterator<KvinRecord> fetchLimited(long limitPerSeries) {
+		List<TableFile> snapshot = new ArrayList<>(files);
+		return fetchAll(snapshot, keys(snapshot).iterator(), limitPerSeries);
+	}
+
+	/**
+	 * Returns the items with their contexts of the given files, in their order.
+	 */
+	private static SortedSet<TableFile.ItemWithContext> keys(List<TableFile> snapshot) {
 		SortedSet<TableFile.ItemWithContext> keys = new TreeSet<>();
 		for (TableFile file : snapshot) {
 			keys.addAll(file.items.keySet());
 		}
-		Iterator<TableFile.ItemWithContext> remainingKeys = keys.iterator();
+		return keys;
+	}
+
+	/**
+	 * Returns the records of the given items, merged one item at a time.
+	 */
+	private IExtendedIterator<KvinRecord> fetchAll(List<TableFile> snapshot, Iterator<TableFile.ItemWithContext> remainingKeys,
+	                                               long limitPerSeries) {
 		return new NiceIterator<>() {
 			Iterator<KvinRecord> records = Collections.emptyIterator();
 

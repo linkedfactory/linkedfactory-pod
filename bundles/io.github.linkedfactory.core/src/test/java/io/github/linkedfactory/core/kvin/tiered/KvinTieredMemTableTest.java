@@ -4,6 +4,7 @@ import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIcebergOptions;
 import io.github.linkedfactory.core.kvin.memtable.KvinMemTable;
+import io.github.linkedfactory.core.kvin.Record;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
 import org.apache.commons.io.FileUtils;
@@ -90,6 +91,54 @@ public class KvinTieredMemTableTest {
 		assertEquals(List.of(3L, 2L, 1L), times(tuples));
 		assertEquals(4.0, tuples.get(0).value);
 		assertEquals(2, store.properties(ITEM, Kvin.DEFAULT_CONTEXT).toList().size());
+	}
+
+	@Test
+	public void archivesTheRecordsOfAHotStoreWithTheIdsOfTheArchive() {
+		List<Object> values = List.of(1, 2L, 3.5f, 4.5, "text", true, URIs.createURI("http://example.org/value"),
+				new Record(OTHER_PROPERTY, 7.0), new Object[]{1, "a"}, java.math.BigInteger.TEN,
+				new java.math.BigDecimal("1.25"), (short) 3);
+		for (int i = 0; i < values.size(); i++) {
+			store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, i + 1, i % 3, 0, values.get(i)));
+		}
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, CHILD, OTHER_PROPERTY, 1, "child"));
+		List<KvinTuple> hot = store.fetch(ITEM, PROPERTY, Kvin.DEFAULT_CONTEXT, 0).toList();
+		// the hot store uses the IDs of the archive, so archival hands over its records
+		assertNotNull(store.hotStore.fetchAllRecords(2));
+
+		store.runArchival();
+		List<KvinTuple> archived = store.archiveStore.fetch(ITEM, PROPERTY, Kvin.DEFAULT_CONTEXT, 0).toList();
+		assertEquals(hot.size(), archived.size());
+		for (int i = 0; i < hot.size(); i++) {
+			assertEquals(hot.get(i).time, archived.get(i).time);
+			assertEquals(hot.get(i).nanos, archived.get(i).nanos);
+			Object expected = hot.get(i).value, actual = archived.get(i).value;
+			if (expected instanceof Object[] array) {
+				assertTrue(java.util.Arrays.equals(array, (Object[]) actual));
+			} else {
+				assertEquals(expected, actual);
+			}
+		}
+		assertEquals("child", store.fetch(CHILD, OTHER_PROPERTY, Kvin.DEFAULT_CONTEXT, 0).next().value);
+	}
+
+	@Test
+	public void archivesAHotStoreWithOwnIdsThroughItsUris() throws IOException {
+		store.close();
+		FileUtils.deleteDirectory(tempDir);
+		// a hot store of an earlier version with its own URI-ID mappings
+		try (KvinMemTable own = new KvinMemTable(new File(tempDir, "hot-1").toPath())) {
+			own.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, CHILD, OTHER_PROPERTY, 1, "first"),
+					new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 2, 2.0),
+					new KvinTuple(Kvin.DEFAULT_CONTEXT, ITEM, PROPERTY, 1, 1.0));
+		}
+		store = open();
+		assertNull(store.hotStore.sharedIdStore());
+		assertNull(store.hotStore.fetchAllRecords(1));
+
+		store.runArchival();
+		assertEquals(List.of(2L, 1L), times(store.archiveStore.fetch(ITEM, PROPERTY, Kvin.DEFAULT_CONTEXT, 0).toList()));
+		assertEquals("first", store.archiveStore.fetch(CHILD, OTHER_PROPERTY, Kvin.DEFAULT_CONTEXT, 0).next().value);
 	}
 
 	@Test

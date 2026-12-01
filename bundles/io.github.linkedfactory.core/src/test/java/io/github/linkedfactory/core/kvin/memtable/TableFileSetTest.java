@@ -1,6 +1,7 @@
 package io.github.linkedfactory.core.kvin.memtable;
 
 import io.github.linkedfactory.core.kvin.records.KvinRecord;
+import net.enilink.commons.iterator.IExtendedIterator;
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
 import org.junit.Before;
@@ -66,6 +67,39 @@ public class TableFileSetTest {
 	 */
 	private TableFileSet open() throws IOException {
 		return new TableFileSet(directory, 1);
+	}
+
+	@Test
+	public void fetchesAllRecordsInPartsOfContiguousItems() throws IOException {
+		try (TableFileSet set = open()) {
+			for (long item = 1; item <= 7; item++) {
+				for (long time = 1; time <= 3; time++) {
+					set.put(new KvinRecord(CTX, item, PROPERTY, time, 0, ("v" + item + time).getBytes(StandardCharsets.UTF_8)));
+				}
+			}
+			// a newer file replaces a value, and a delete removes the values of an item
+			set.put(new KvinRecord(CTX, 2, PROPERTY, 2, 0, "new".getBytes(StandardCharsets.UTF_8)));
+			set.delete(5, CTX);
+
+			List<KvinRecord> all = set.fetchAll().toList();
+			List<IExtendedIterator<KvinRecord>> parts = set.fetchAll(3);
+			assertEquals(3, parts.size());
+			List<KvinRecord> joined = new java.util.ArrayList<>();
+			for (IExtendedIterator<KvinRecord> part : parts) {
+				part.forEachRemaining(joined::add);
+				part.close();
+			}
+			// byte arrays are compared by their contents
+			java.util.function.Function<KvinRecord, String> text = r -> r.itemId() + "/" + r.time() + "="
+					+ new String((byte[]) r.value(), StandardCharsets.UTF_8);
+			assertEquals(all.stream().map(text).toList(), joined.stream().map(text).toList());
+			assertEquals(18, joined.size());
+			assertTrue(joined.stream().map(text).anyMatch("2/2=new"::equals));
+
+			// at most one part per item; the deleted item has none
+			assertEquals(6, set.fetchAll(10).size());
+			assertThrows(IllegalArgumentException.class, () -> set.fetchAll(0));
+		}
 	}
 
 	@Test
