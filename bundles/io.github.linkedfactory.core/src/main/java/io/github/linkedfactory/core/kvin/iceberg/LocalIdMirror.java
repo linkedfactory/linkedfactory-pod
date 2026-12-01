@@ -14,6 +14,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
@@ -26,14 +27,19 @@ import java.util.Map;
  * The mappings of the ID tables never change, so a mapping in the copy is valid as long as the
  * tables exist. The copy holds the UUIDs of the tables and is cleared if the tables were
  * replaced, for example by a new archive at the same location. It only has mappings that were
- * committed to the tables; a URI that is not in it may still be in the tables. Writes are not
- * synced, as lost mappings are read from the tables again.
+ * committed to the tables. For each table, it may also hold the snapshot up to which it has all
+ * mappings of the table: if the table is at that snapshot, a URI that is not in the copy is not in
+ * the table either. Otherwise, a URI that is not in it may still be in the table. Writes are not
+ * synced, as lost mappings are read from the tables again; the snapshot is written together with
+ * the mappings, so it is never kept without them.
  */
 final class LocalIdMirror implements AutoCloseable {
 	// prefixes of the keys after the byte of the ID table
 	private static final byte URI_TO_ID = 0;
 	private static final byte ID_TO_URI = 1;
 	private static final byte[] TABLES_KEY = "\0tables".getBytes(StandardCharsets.UTF_8);
+	// followed by the byte of the ID table
+	private static final byte[] COMPLETE_KEY = "\0complete".getBytes(StandardCharsets.UTF_8);
 
 	private final DB db;
 
@@ -108,7 +114,15 @@ final class LocalIdMirror implements AutoCloseable {
 	 * Adds mappings that are committed to the ID table.
 	 */
 	void put(int table, Map<URI, Long> mappings) {
-		if (mappings.isEmpty()) {
+		put(table, mappings, null);
+	}
+
+	/**
+	 * Adds mappings that are committed to the ID table, and records that the copy has all
+	 * mappings of the given snapshot of the table unless it is null.
+	 */
+	void put(int table, Map<URI, Long> mappings, Long completeSnapshot) {
+		if (mappings.isEmpty() && completeSnapshot == null) {
 			return;
 		}
 		try (WriteBatch batch = db.createWriteBatch()) {
@@ -116,10 +130,28 @@ final class LocalIdMirror implements AutoCloseable {
 				batch.put(uriKey(table, uri), ByteBuffer.allocate(Long.BYTES).putLong(id).array());
 				batch.put(idKey(table, id), uri.toString().getBytes(StandardCharsets.UTF_8));
 			});
+			if (completeSnapshot != null) {
+				batch.put(completeKey(table), ByteBuffer.allocate(Long.BYTES).putLong(completeSnapshot).array());
+			}
 			db.write(batch);
 		} catch (IOException e) {
 			throw new UncheckedIOException(e);
 		}
+	}
+
+	/**
+	 * Returns the snapshot of the ID table up to which the copy has all mappings, or null if
+	 * it is not known.
+	 */
+	Long completeSnapshot(int table) {
+		byte[] value = db.get(completeKey(table));
+		return value == null ? null : ByteBuffer.wrap(value).getLong();
+	}
+
+	private static byte[] completeKey(int table) {
+		byte[] key = Arrays.copyOf(COMPLETE_KEY, COMPLETE_KEY.length + 1);
+		key[COMPLETE_KEY.length] = (byte) (table + 1);
+		return key;
 	}
 
 	@Override

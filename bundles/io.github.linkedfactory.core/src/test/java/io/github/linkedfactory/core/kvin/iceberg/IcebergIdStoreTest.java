@@ -359,6 +359,177 @@ public class IcebergIdStoreTest {
 	}
 
 	@Test
+	public void newUrisAreNotLookedUpInTheTablesOfACompleteLocalCopy() throws Exception {
+		store.close();
+		store = openWithMirror();
+		// own appends and the compactions between them keep the copy complete
+		List<URI> uris = flushOneItemEach("complete", 20);
+		store.awaitCompaction();
+
+		long reads = store.dataFileReads();
+		assertEquals(0, store.getId(URIs.createURI("urn:ids:complete:unknown"), IdKind.ITEM, false));
+		URI created = URIs.createURI("urn:ids:complete:new");
+		long id = store.getId(created, IdKind.ITEM, true);
+		store.flush();
+		assertEquals(id, store.getId(created, IdKind.ITEM, false));
+		assertEquals(uris.size() + 1, store.getIds(new ArrayList<>(List.of(created)) {{
+			addAll(uris);
+		}}, IdKind.ITEM, false).size());
+		assertEquals("lookups of a complete copy read no data files", reads, store.dataFileReads());
+
+		// the copy stays complete when the store is opened again
+		store.close();
+		store = openWithMirror();
+		assertEquals(0, store.getId(URIs.createURI("urn:ids:complete:unknown2"), IdKind.ITEM, false));
+		assertEquals(0, store.dataFileReads());
+	}
+
+	@Test
+	public void copiesTheAppendsOfOtherStoresIntoTheLocalCopy() throws Exception {
+		store.close();
+		store = openWithMirror();
+		URI own = URIs.createURI("urn:ids:catchup:own");
+		long ownId = store.getId(own, IdKind.ITEM, true);
+		store.flush();
+		store.close();
+
+		// a store without the local copy appends two mappings
+		store = new IcebergIdStore(directory.toString());
+		URI first = URIs.createURI("urn:ids:catchup:first");
+		URI second = URIs.createURI("urn:ids:catchup:second");
+		long firstId = store.getId(first, IdKind.ITEM, true);
+		store.flush();
+		long secondId = store.getId(second, IdKind.ITEM, true);
+		store.flush();
+		store.close();
+
+		store = openWithMirror();
+		assertEquals(secondId, store.getId(second, IdKind.ITEM, false));
+		// only the files of the two appends are read
+		assertEquals(2, store.dataFileReads());
+		assertEquals(firstId, store.getId(first, IdKind.ITEM, false));
+		assertEquals(ownId, store.getId(own, IdKind.ITEM, false));
+		assertEquals(0, store.getId(URIs.createURI("urn:ids:catchup:unknown"), IdKind.ITEM, false));
+		assertEquals(2, store.dataFileReads());
+	}
+
+	@Test
+	public void copiesAllMappingsIfTheLocalCopyIsNotComplete() throws Exception {
+		List<URI> uris = flushOneItemEach("copy", 10);
+		store.close();
+
+		store = openWithMirror();
+		assertEquals(0, store.getId(URIs.createURI("urn:ids:copy:unknown"), IdKind.ITEM, false));
+		long reads = store.dataFileReads();
+		assertTrue(reads > 0);
+		store.close();
+
+		// without the data files of the tables, the complete copy answers all lookups
+		deleteDataFiles();
+		store = openWithMirror();
+		assertEquals(uris.size(), store.getIds(uris, IdKind.ITEM, false).size());
+		assertEquals(0, store.getId(URIs.createURI("urn:ids:copy:unknown"), IdKind.ITEM, false));
+		assertEquals(0, store.dataFileReads());
+	}
+
+	private long appends(String table) {
+		var idTable = table(table);
+		idTable.refresh();
+		long appends = 0;
+		for (var snapshot : idTable.snapshots()) {
+			if (org.apache.iceberg.DataOperations.APPEND.equals(snapshot.operation())) {
+				appends++;
+			}
+		}
+		return appends;
+	}
+
+	@Test
+	public void flushesThatWaitForARunningCommitShareTheNextOne() throws Exception {
+		var inCommit = new java.util.concurrent.CountDownLatch(1);
+		var release = new java.util.concurrent.CountDownLatch(1);
+		store.beforeCommit = () -> {
+			if (inCommit.getCount() > 0) {
+				inCommit.countDown();
+				try {
+					release.await();
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+				}
+			}
+		};
+		var executor = Executors.newFixedThreadPool(5);
+		try {
+			URI first = URIs.createURI("urn:ids:group:first");
+			var firstFlush = executor.submit(() -> {
+				long id = store.getId(first, IdKind.ITEM, true);
+				store.flush();
+				return id;
+			});
+			assertTrue(inCommit.await(10, TimeUnit.SECONDS));
+
+			// lookups and allocations go on while the commit runs
+			assertEquals(1, store.getId(first, IdKind.ITEM, false));
+			assertEquals(first, store.getUri(1, IdKind.ITEM));
+			List<java.util.concurrent.Future<Long>> flushes = new ArrayList<>();
+			for (int i = 0; i < 4; i++) {
+				URI uri = URIs.createURI("urn:ids:group:" + i);
+				flushes.add(executor.submit(() -> {
+					long id = store.getId(uri, IdKind.ITEM, true);
+					store.flush();
+					return id;
+				}));
+			}
+			long deadline = System.currentTimeMillis() + 10_000;
+			while (store.pendingMappings() < 4) {
+				assertTrue("the allocations wait for the commit", System.currentTimeMillis() < deadline);
+				Thread.sleep(10);
+			}
+			assertEquals("the held commit has not committed yet", 0, appends("items"));
+			assertTrue("the flushes wait for the running commit", flushes.stream().noneMatch(java.util.concurrent.Future::isDone));
+
+			release.countDown();
+			java.util.Set<Long> ids = new HashSet<>(List.of(firstFlush.get(10, TimeUnit.SECONDS)));
+			for (var flush : flushes) {
+				ids.add(flush.get(10, TimeUnit.SECONDS));
+			}
+			assertEquals(5, ids.size());
+		} finally {
+			// also after a failed assertion, so that the held commit ends
+			release.countDown();
+			executor.shutdown();
+			assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS));
+		}
+		// the four flushes that waited share one commit
+		assertEquals(2, appends("items"));
+		assertEquals(0, store.pendingMappings());
+		store.close();
+		store = new IcebergIdStore(directory.toString());
+		assertEquals(5, store.getIds(List.of(URIs.createURI("urn:ids:group:first"), URIs.createURI("urn:ids:group:0"),
+				URIs.createURI("urn:ids:group:1"), URIs.createURI("urn:ids:group:2"), URIs.createURI("urn:ids:group:3")),
+				IdKind.ITEM, false).size());
+	}
+
+	@Test
+	public void aFailedCommitKeepsTheMappingsForTheNextFlush() throws Exception {
+		URI uri = URIs.createURI("urn:ids:failed");
+		long id = store.getId(uri, IdKind.ITEM, true);
+		store.beforeCommit = () -> {
+			throw new IllegalStateException("commit fails");
+		};
+		assertThrows(IllegalStateException.class, store::flush);
+		assertEquals(1, store.pendingMappings());
+		assertEquals(id, store.getId(uri, IdKind.ITEM, false));
+
+		store.beforeCommit = null;
+		store.flush();
+		assertEquals(0, store.pendingMappings());
+		store.close();
+		store = new IcebergIdStore(directory.toString());
+		assertEquals(id, store.getId(uri, IdKind.ITEM, false));
+	}
+
+	@Test
 	public void compactsTheFilesOfManyFlushesInTheBackground() throws Exception {
 		List<URI> uris = flushOneItemEach("many", 40);
 		store.awaitCompaction();
