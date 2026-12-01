@@ -4,6 +4,7 @@ import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinException;
 import io.github.linkedfactory.core.kvin.KvinListener;
 import io.github.linkedfactory.core.kvin.KvinTuple;
+import io.github.linkedfactory.core.kvin.records.KvinRecord;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIceberg;
 import io.github.linkedfactory.core.kvin.iceberg.KvinIcebergOptions;
 import io.github.linkedfactory.core.kvin.ids.IdKind;
@@ -376,8 +377,20 @@ public class KvinTiered implements Kvin {
 	 */
 	private void archive(HotStore store) {
 		if (archiveStore instanceof KvinIceberg icebergStore) {
+			int parts = archiveParts(store.sizeInBytes());
+			// a hot store with the IDs of the archive hands over its records without URIs
+			List<IExtendedIterator<KvinRecord>> records = store.sharedIdStore() != null
+					&& store.sharedIdStore() == icebergStore.getIdStore() ? store.fetchAllRecords(parts) : null;
+			if (records != null) {
+				try {
+					icebergStore.appendRecords(records.stream().<Iterable<KvinRecord>>map(part -> () -> part).toList());
+				} finally {
+					records.forEach(IExtendedIterator::close);
+				}
+				return;
+			}
 			try (IExtendedIterator<KvinTuple> series = store.fetchLatest()) {
-				icebergStore.appendSeries(store, series, archiveParts(store.sizeInBytes()));
+				icebergStore.appendSeries(store, series, parts);
 			}
 		} else {
 			try (IExtendedIterator<KvinTuple> tuples = store.fetchAll()) {
