@@ -470,6 +470,33 @@ public class IcebergPartitioningTest {
 	}
 
 	@Test
+	public void appendSortedChecksTheLengthOfLargerFilesLessOftenButKeepsTheTargetSize() throws Exception {
+		long targetSize = 64 * 1024;
+		try (var store = new IcebergRecordStore(root().toString())) {
+			table().updateProperties()
+					.set("write.target-file-size-bytes", Long.toString(targetSize))
+					.set("kvin.compaction.min-files", "1000")
+					.commit();
+			List<KvinRecord> input = new ArrayList<>();
+			java.util.Random random = new java.util.Random(1);
+			for (long item = 1; item <= 20; item++) {
+				for (long time = 20_000; time > 0; time--) {
+					input.add(new KvinRecord(0, item, 1, time, 0, random.nextDouble()));
+				}
+			}
+			store.appendSorted(input);
+
+			List<DataFile> files = files();
+			assertTrue("the rows are split into several files: " + files.size(), files.size() > 2);
+			for (DataFile file : files) {
+				assertTrue("file of " + file.fileSizeInBytes() + " bytes", file.fileSizeInBytes() < 2 * targetSize);
+			}
+			assertValidFiles();
+			assertEquals(20_000, times(store, 7, 1, 0).size());
+		}
+	}
+
+	@Test
 	public void appendSortedRejectsUnsortedRecords() throws Exception {
 		try (var store = new IcebergRecordStore(root().toString())) {
 			List<KvinRecord> input = new ArrayList<>(sortedRecords());
