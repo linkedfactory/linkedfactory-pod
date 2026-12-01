@@ -652,6 +652,58 @@ public class IcebergPartitioningTest {
 	}
 
 	@Test
+	public void compactionMergesRangesOfItemsInParallelIntoOneFile() throws Exception {
+		try (var store = new IcebergRecordStore(root().toString())) {
+			// several row groups per file, whose first items are the candidates for splits
+			table().updateProperties().set("kvin.compaction.min-files", "1000")
+					.set("write.parquet.row-group-size-bytes", "16384").commit();
+			// four appends with values of all items at other times, so that the files overlap
+			List<KvinRecord> all = new ArrayList<>();
+			for (int append = 0; append < 4; append++) {
+				List<KvinRecord> records = new ArrayList<>();
+				for (long item = 1; item <= 40; item++) {
+					for (long property = 1; property <= 2; property++) {
+						for (long time = 300; time > 0; time--) {
+							long t = append * 1000 + time;
+							records.add(new KvinRecord(0, item, property, t, 0, (double) (item * 100_000 + t)));
+						}
+					}
+				}
+				store.appendSorted(records);
+				all.addAll(records);
+			}
+			List<DataFile> inputs = files();
+			assertEquals(4, inputs.size());
+			// the merge is split at items into ranges
+			store.compactionSplitRecords = 0;
+			List<long[]> splits = store.splitKeys(inputs, 3);
+			assertEquals(2, splits.size());
+			assertTrue(splits.get(0)[1] > 1 && splits.get(0)[1] < splits.get(1)[1] && splits.get(1)[1] <= 40);
+
+			table().updateProperties().set("kvin.compaction.min-files", "4").commit();
+			store.compact();
+			List<DataFile> files = files();
+			assertEquals("the ranges are concatenated into one file", 1, files.size());
+			assertEquals(all.size(), files.getFirst().recordCount());
+			assertValidFiles();
+			for (long item : List.of(1L, splits.get(0)[1] - 1, splits.get(0)[1], 40L)) {
+				List<KvinRecord> series;
+				try (var rows = store.fetch(item, 2L, 0L, 0)) {
+					series = rows.toList();
+				}
+				assertEquals(1200, series.size());
+				assertEquals(3300L, series.getFirst().time());
+				assertEquals(item * 100_000 + 3300.0, series.getFirst().value());
+				assertEquals(1L, series.getLast().time());
+				// each series is marked once as the first of the file
+				try (var properties = store.properties(item, 0L)) {
+					assertEquals(List.of(1L, 2L), properties.toList());
+				}
+			}
+		}
+	}
+
+	@Test
 	public void appendSortedCommitsNoPartIfOnePartFails() throws Exception {
 		try (var store = new IcebergRecordStore(root().toString())) {
 			List<KvinRecord> input = sortedRecords();

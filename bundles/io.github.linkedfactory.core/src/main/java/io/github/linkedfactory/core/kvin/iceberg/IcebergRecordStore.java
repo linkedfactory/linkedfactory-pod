@@ -1,5 +1,6 @@
 package io.github.linkedfactory.core.kvin.iceberg;
 
+import com.google.common.cache.CacheBuilder;
 import com.google.common.util.concurrent.Uninterruptibles;
 import io.github.linkedfactory.core.kvin.records.KvinRecordStore;
 import io.github.linkedfactory.core.kvin.records.KvinRecord;
@@ -64,6 +65,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -106,7 +108,8 @@ import java.util.function.Predicate;
  * has F files of one tier, they are merge-sorted into files of a higher tier, so each
  * record is rewritten at most once per tier. Files smaller than half
  * {@code write.target-file-size-bytes} (default 128 MiB) are eligible; merged output
- * rolls at the target size. Existing snapshots and readers retain their original
+ * rolls at the target size. Large merges are split into ranges of items that are merged in
+ * parallel, see {@link #COMPACTION_THREADS}. Existing snapshots and readers retain their original
  * files. Background compaction failures are logged; {@link #compact()} runs a
  * compaction and throws its failures. The preceding append always remains committed.</p>
  */
@@ -145,6 +148,13 @@ public class IcebergRecordStore implements KvinRecordStore {
 	private static final Schema SCHEMA = new Schema(Types.NestedField.required(1, "itemId", Types.LongType.get()), Types.NestedField.required(2, "contextId", Types.LongType.get()), Types.NestedField.required(3, "propertyId", Types.LongType.get()), Types.NestedField.required(4, "time", Types.LongType.get()), Types.NestedField.required(5, "seqNr", Types.IntegerType.get()), Types.NestedField.required(6, "first", Types.BooleanType.get()), Types.NestedField.optional(7, "valueInt", Types.IntegerType.get()), Types.NestedField.optional(8, "valueLong", Types.LongType.get()), Types.NestedField.optional(9, "valueFloat", Types.FloatType.get()), Types.NestedField.optional(10, "valueDouble", Types.DoubleType.get()), Types.NestedField.optional(11, "valueString", Types.StringType.get()), Types.NestedField.optional(12, "valueBool", Types.BooleanType.get()), Types.NestedField.optional(13, "valueObject", Types.BinaryType.get()), Types.NestedField.optional(NANOS_FIELD_ID, "nanos", Types.IntegerType.get()));
 	// a row without values, whose copies are the rows that are written
 	private static final GenericRecord ROW_TEMPLATE = GenericRecord.create(SCHEMA);
+	/*
+	 * The threads that merge the files of one compaction, each a range of contexts and items:
+	 * two less than the processors, so that writes keep processors, but at most four.
+	 */
+	static final int COMPACTION_THREADS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() - 2));
+	// the records of the files of a compaction below which they are merged in one thread
+	static final long COMPACTION_SPLIT_RECORDS = 1_000_000;
 	// the most rows that a sorted file writer writes between two checks of the file length
 	private static final long MAX_LENGTH_CHECK_INTERVAL = 1000;
 
@@ -152,11 +162,32 @@ public class IcebergRecordStore implements KvinRecordStore {
 
 	private static final Comparator<org.apache.iceberg.data.Record> ORDER = Comparator.comparingLong((org.apache.iceberg.data.Record r) -> (Long) r.get(1)).thenComparingLong(r -> (Long) r.get(0)).thenComparingLong(r -> (Long) r.get(2)).thenComparing((a, b) -> Long.compare((Long) b.get(3), (Long) a.get(3))).thenComparing((a, b) -> Integer.compare(nanos(b), nanos(a))).thenComparing((a, b) -> Integer.compare((Integer) b.get(4), (Integer) a.get(4)));
 
-	private static final Comparator<KvinRow> ROW_ORDER = Comparator.comparingLong(KvinRow::contextId).thenComparingLong(KvinRow::itemId).thenComparingLong(KvinRow::propertyId).thenComparing((a, b) -> Long.compare(b.time(), a.time())).thenComparing((a, b) -> Integer.compare(b.nanos(), a.nanos())).thenComparing((a, b) -> Integer.compare(b.seqNr(), a.seqNr()));
+	// the order of the rows of sorted files; written out, as merges compare rows several times per row
+	private static final Comparator<KvinRow> ROW_ORDER = (a, b) -> {
+		int c = Long.compare(a.contextId(), b.contextId());
+		if (c == 0) {
+			c = Long.compare(a.itemId(), b.itemId());
+			if (c == 0) {
+				c = Long.compare(a.propertyId(), b.propertyId());
+				if (c == 0) {
+					c = Long.compare(b.time(), a.time());
+					if (c == 0) {
+						c = Integer.compare(b.nanos(), a.nanos());
+						if (c == 0) {
+							c = Integer.compare(b.seqNr(), a.seqNr());
+						}
+					}
+				}
+			}
+		}
+		return c;
+	};
 
 	private final ArchiveLocation root;
 	// footers, page indexes, decoded pages and file handles of fetches
 	private final ReadCaches readCaches;
+	// the records of the files of a compaction below which they are merged in one thread; lower in tests
+	long compactionSplitRecords = COMPACTION_SPLIT_RECORDS;
 	// the Hadoop configuration of the files that the store writes itself
 	private final Configuration hadoopConf;
 	private final Table table;
@@ -423,18 +454,29 @@ public class IcebergRecordStore implements KvinRecordStore {
 	 * the records that a writer writes one after another: Parquet copies the values of a row
 	 * when it writes it.
 	 */
+	private static void fill(GenericRecord row, KvinRow record) throws IOException {
+		fill(row, record.contextId(), record.itemId(), record.propertyId(), record.time(), record.nanos(), record.seqNr(),
+				record.value());
+	}
+
 	private static void fill(GenericRecord row, KvinRecord record) throws IOException {
+		fill(row, record.contextId(), record.itemId(), record.propertyId(), record.time(), record.nanos(), record.seqNr(),
+				record.value());
+	}
+
+	private static void fill(GenericRecord row, long contextId, long itemId, long propertyId, long time, int nanos,
+			int seqNr, Object value) throws IOException {
 		for (int field = FIRST_VALUE; field <= LAST_VALUE; field++) {
 			row.set(field, null);
 		}
-		row.set(0, record.itemId());
-		row.set(1, record.contextId());
-		row.set(2, record.propertyId());
-		row.set(3, record.time());
-		row.set(4, record.seqNr());
+		row.set(0, itemId);
+		row.set(1, contextId);
+		row.set(2, propertyId);
+		row.set(3, time);
+		row.set(4, seqNr);
 		row.set(5, false);
-		row.set(NANOS, record.nanos() == 0 ? null : record.nanos());
-		setValue(row, record.value());
+		row.set(NANOS, nanos == 0 ? null : nanos);
+		setValue(row, value);
 	}
 
 	/**
@@ -503,26 +545,37 @@ public class IcebergRecordStore implements KvinRecordStore {
 	 */
 	private List<List<SortedFile>> writeSortedParts(List<? extends Iterable<KvinRecord>> parts, PartitionSpec spec,
 			long targetSize, List<String> paths) throws IOException {
-		ExecutorService writers = Executors.newFixedThreadPool(parts.size(), task -> {
-			Thread thread = new Thread(task, "kvin-iceberg-sorted-writer");
+		List<Callable<List<SortedFile>>> tasks = new ArrayList<>();
+		for (Iterable<KvinRecord> part : parts) {
+			tasks.add(() -> {
+				List<SortedFile> files = new ArrayList<>();
+				writeSorted(part, spec, targetSize, files, paths);
+				return files;
+			});
+		}
+		return inParallel(tasks, "kvin-iceberg-sorted-writer");
+	}
+
+	/**
+	 * Runs the tasks in threads of their own and returns their results in the order of the
+	 * tasks. Waits for all tasks, also after a failure, and then throws the first failure.
+	 */
+	private static <T> List<T> inParallel(List<Callable<T>> tasks, String threadName) throws IOException {
+		ExecutorService threads = Executors.newFixedThreadPool(tasks.size(), task -> {
+			Thread thread = new Thread(task, threadName);
 			thread.setDaemon(true);
 			return thread;
 		});
 		try {
-			List<Future<Void>> futures = new ArrayList<>();
-			List<List<SortedFile>> written = new ArrayList<>();
-			for (Iterable<KvinRecord> part : parts) {
-				List<SortedFile> files = new ArrayList<>();
-				written.add(files);
-				futures.add(writers.submit(() -> {
-					writeSorted(part, spec, targetSize, files, paths);
-					return null;
-				}));
+			List<Future<T>> futures = new ArrayList<>();
+			for (Callable<T> task : tasks) {
+				futures.add(threads.submit(task));
 			}
+			List<T> results = new ArrayList<>();
 			Throwable failure = null;
-			for (Future<Void> future : futures) {
+			for (Future<T> future : futures) {
 				try {
-					Uninterruptibles.getUninterruptibly(future);
+					results.add(Uninterruptibles.getUninterruptibly(future));
 				} catch (ExecutionException e) {
 					if (failure == null) {
 						failure = e.getCause();
@@ -540,11 +593,12 @@ public class IcebergRecordStore implements KvinRecordStore {
 			} else if (failure != null) {
 				throw new IOException(failure);
 			}
-			return written;
+			return results;
 		} finally {
-			writers.shutdown();
+			threads.shutdown();
 		}
 	}
+
 
 	/**
 	 * Writes sorted records to new data files, one at a time per partition, and adds the
@@ -601,6 +655,17 @@ public class IcebergRecordStore implements KvinRecordStore {
 	 */
 	private List<DataFile> concatenate(List<List<SortedFile>> parts, PartitionSpec spec, long targetSize,
 			List<String> paths) throws IOException {
+		return concatenate(parts, spec, targetSize, paths, false);
+	}
+
+	/**
+	 * Concatenates files like {@link #concatenate(List, PartitionSpec, long, List)}.
+	 *
+	 * @param ordered whether the caller guarantees that the files of each partition are in
+	 *                ascending order, so that their records need not be compared
+	 */
+	private List<DataFile> concatenate(List<List<SortedFile>> parts, PartitionSpec spec, long targetSize,
+			List<String> paths, boolean ordered) throws IOException {
 		Map<PartitionGroup, List<SortedFile>> partitions = new LinkedHashMap<>();
 		for (List<SortedFile> part : parts) {
 			for (SortedFile file : part) {
@@ -614,7 +679,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 			List<SortedFile> run = new ArrayList<>();
 			long runSize = 0;
 			for (SortedFile file : files) {
-				boolean continues = !run.isEmpty() && run.getLast().last().compareTo(file.first()) < 0
+				boolean continues = !run.isEmpty() && (ordered || run.getLast().last().compareTo(file.first()) < 0)
 						&& runSize + file.file().fileSizeInBytes() <= targetSize;
 				if (!continues) {
 					result.add(concatenate(run, spec, paths));
@@ -698,7 +763,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 	 */
 	private final class SortedFileWriter {
 		private final PartitionSpec spec;
-		private final PartitionKey partition;
+		private final StructLike partition;
 		private final long targetSize;
 		private final List<SortedFile> files;
 		private final List<String> paths;
@@ -709,7 +774,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 		// the rows of the current file, and the number of rows after which its length is checked
 		private long rows, nextLengthCheck;
 
-		SortedFileWriter(PartitionSpec spec, PartitionKey partition, long targetSize, List<SortedFile> files,
+		SortedFileWriter(PartitionSpec spec, StructLike partition, long targetSize, List<SortedFile> files,
 				List<String> paths) {
 			this.spec = spec;
 			this.partition = partition;
@@ -988,45 +1053,166 @@ public class IcebergRecordStore implements KvinRecordStore {
 	private record PartitionGroup(int specId, StructLikeWrapper partition) {
 	}
 
-	private Set<DataFile> mergeCompactionFiles(Table table, Iterable<DataFile> files, PartitionSpec spec,
+	private Set<DataFile> mergeCompactionFiles(Table table, Collection<DataFile> files, PartitionSpec spec,
 			StructLike partition, long targetSize, List<String> paths) throws IOException {
-		Set<DataFile> replacements = new LinkedHashSet<>();
-		PriorityQueue<CompactionCursor> queue = new PriorityQueue<>((a, b) -> ORDER.compare(a.row, b.row));
-		try (CloseableGroup readers = new CloseableGroup()) {
+		List<long[]> splits = splitKeys(files, COMPACTION_THREADS);
+		// the files are read once, so without a page cache, and with buffered streams for their page indexes
+		try (ReadCaches caches = new ReadCaches(CacheBuilder.newBuilder().build(), CacheBuilder.newBuilder().build(), 0,
+				new ParquetInputFiles(hadoopConf, false), hadoopConf)) {
+			List<Callable<List<SortedFile>>> ranges = new ArrayList<>();
+			for (int range = 0; range <= splits.size(); range++) {
+				long[] from = range == 0 ? null : splits.get(range - 1);
+				long[] to = range == splits.size() ? null : splits.get(range);
+				ranges.add(() -> mergeRange(files, spec, partition, targetSize, paths, from, to, caches));
+			}
+			List<List<SortedFile>> merged = splits.isEmpty()
+					? List.of(mergeRange(files, spec, partition, targetSize, paths, null, null, caches))
+					: inParallel(ranges, "kvin-iceberg-compaction-merge");
+			// the ranges are in ascending order and each series is in one of them
+			return new LinkedHashSet<>(concatenate(merged, spec, targetSize, paths, true));
+		}
+	}
+
+	/**
+	 * Merges the rows of the files whose context and item are in [from, to) into sorted files.
+	 * A null bound is open. The files are read with {@link SeriesSkippingReader}, which reads
+	 * only the pages that may hold rows of the range.
+	 */
+	private List<SortedFile> mergeRange(Collection<DataFile> files, PartitionSpec spec, StructLike partition,
+			long targetSize, List<String> paths, long[] from, long[] to, ReadCaches caches) throws IOException {
+		Expression filter = Expressions.alwaysTrue();
+		if (from != null) {
+			filter = Expressions.and(filter, Expressions.or(Expressions.greaterThan("contextId", from[0]),
+					Expressions.and(Expressions.equal("contextId", from[0]), Expressions.greaterThanOrEqual("itemId", from[1]))));
+		}
+		if (to != null) {
+			filter = Expressions.and(filter, Expressions.or(Expressions.lessThan("contextId", to[0]),
+					Expressions.and(Expressions.equal("contextId", to[0]), Expressions.lessThan("itemId", to[1]))));
+		}
+		List<SortedFile> result = new ArrayList<>();
+		PriorityQueue<MergeCursor> queue = new PriorityQueue<>((a, b) -> ROW_ORDER.compare(a.row, b.row));
+		SortedFileWriter writer = new SortedFileWriter(spec, partition, targetSize, result, paths);
+		List<SeriesSkippingReader> readers = new ArrayList<>();
+		try {
 			for (DataFile file : files) {
-				CloseableIterable<org.apache.iceberg.data.Record> rows = Parquet.read(table.io().newInputFile(file.location()))
-						.project(SCHEMA).createReaderFunc(schema -> GenericParquetReaders.buildReader(SCHEMA, schema)).build();
-				readers.addCloseable(rows);
-				CompactionCursor cursor = new CompactionCursor(rows.iterator());
+				SeriesSkippingReader reader = new SeriesSkippingReader(SCHEMA, file, filter, caches);
+				readers.add(reader);
+				MergeCursor cursor = new MergeCursor(reader);
 				if (cursor.advance()) {
 					queue.add(cursor);
 				}
 			}
+			// one row for all records, as each is written before the next one
+			GenericRecord row = ROW_TEMPLATE.copy();
 			while (!queue.isEmpty()) {
-				DataWriter<org.apache.iceberg.data.Record> writer = newWriter(table, spec, partition, targetSize, paths);
-				long item = 0, context = 0, property = 0;
-				boolean first = true;
-				try (writer) {
-					do {
-						CompactionCursor cursor = queue.remove();
-						org.apache.iceberg.data.Record row = cursor.row;
-						long nextItem = (Long) row.get(0), nextContext = (Long) row.get(1), nextProperty = (Long) row.get(2);
-						row.set(5, first || nextItem != item || nextContext != context || nextProperty != property);
-						writer.write(row);
-						item = nextItem;
-						context = nextContext;
-						property = nextProperty;
-						first = false;
-						if (cursor.advance()) {
-							queue.add(cursor);
-						}
-					} while (!queue.isEmpty() && writer.length() < targetSize);
+				MergeCursor cursor = queue.remove();
+				fill(row, cursor.row);
+				writer.write(row, null);
+				if (cursor.advance()) {
+					queue.add(cursor);
 				}
-				replacements.add(writer.toDataFile());
+			}
+			writer.finish();
+		} catch (IOException | RuntimeException e) {
+			writer.abort(e);
+			throw e;
+		} finally {
+			for (SeriesSkippingReader reader : readers) {
+				reader.close();
 			}
 		}
-		return replacements;
+		return result;
 	}
+
+	/**
+	 * The next row of a file of a merge.
+	 */
+	private static final class MergeCursor {
+		private final SeriesSkippingReader reader;
+		private KvinRow row;
+
+		private MergeCursor(SeriesSkippingReader reader) {
+			this.reader = reader;
+		}
+
+		private boolean advance() {
+			if (!reader.hasNext()) {
+				return false;
+			}
+			row = reader.next();
+			return true;
+		}
+	}
+
+	/**
+	 * Returns the keys of context and item at which a merge of the files is split into about
+	 * equal ranges for the given number of threads, from the minimum items of the pages of the
+	 * files, or of their row groups if they have no page index. Returns no keys for small
+	 * merges and files without statistics.
+	 */
+	List<long[]> splitKeys(Collection<DataFile> files, int threads) throws IOException {
+		// merging costs time per record, whatever the size of the files
+		long records = files.stream().mapToLong(DataFile::recordCount).sum();
+		if (threads < 2 || records < compactionSplitRecords) {
+			return List.of();
+		}
+		// the minimum context and item of each page of the items, or of each row group, and its number of rows
+		List<long[]> groups = new ArrayList<>();
+		long rows = 0;
+		for (DataFile file : files) {
+			try (var reader = org.apache.parquet.hadoop.ParquetFileReader.open(bufferedInputFile(file))) {
+				for (var block : reader.getFooter().getBlocks()) {
+					Long context = null;
+					org.apache.parquet.hadoop.metadata.ColumnChunkMetaData itemChunk = null;
+					for (var column : block.getColumns()) {
+						String name = column.getPath().toDotString();
+						var statistics = column.getStatistics();
+						if (name.equals("contextId") && statistics != null && statistics.hasNonNullValue()) {
+							context = (Long) statistics.genericGetMin();
+						} else if (name.equals("itemId")) {
+							itemChunk = column;
+						}
+					}
+					if (context == null || itemChunk == null) {
+						return List.of();
+					}
+					var items = reader.readColumnIndex(itemChunk);
+					var offsets = reader.readOffsetIndex(itemChunk);
+					if (items != null && offsets != null && items.getMinValues().size() == offsets.getPageCount()) {
+						for (int page = 0; page < offsets.getPageCount(); page++) {
+							long pageRows = offsets.getLastRowIndex(page, block.getRowCount()) - offsets.getFirstRowIndex(page) + 1;
+							long item = items.getMinValues().get(page).order(java.nio.ByteOrder.LITTLE_ENDIAN).getLong(0);
+							groups.add(new long[]{context, item, pageRows});
+						}
+					} else if (itemChunk.getStatistics() != null && itemChunk.getStatistics().hasNonNullValue()) {
+						groups.add(new long[]{context, (Long) itemChunk.getStatistics().genericGetMin(), block.getRowCount()});
+					} else {
+						return List.of();
+					}
+					rows += block.getRowCount();
+				}
+			}
+		}
+		groups.sort(Comparator.<long[]>comparingLong(g -> g[0]).thenComparingLong(g -> g[1]));
+		List<long[]> splits = new ArrayList<>();
+		long seen = 0;
+		int next = 1;
+		for (long[] group : groups) {
+			if (next < threads && seen >= rows * next / threads) {
+				long[] key = {group[0], group[1]};
+				// a split at the smallest key or at the previous split would give an empty range
+				long[] previous = splits.isEmpty() ? groups.getFirst() : splits.getLast();
+				if (previous[0] != key[0] || previous[1] != key[1]) {
+					splits.add(key);
+					next++;
+				}
+			}
+			seen += group[2];
+		}
+		return splits;
+	}
+
+
 
 	private DataWriter<org.apache.iceberg.data.Record> newWriter(Table table, PartitionSpec spec, StructLike partition,
 			Long targetSize, List<String> paths) throws IOException {
@@ -1046,23 +1232,6 @@ public class IcebergRecordStore implements KvinRecordStore {
 		var appender = builder.writerVersion(ParquetProperties.WriterVersion.PARQUET_2_0)
 				.createWriterFunc(message -> GenericParquetWriter.create(SCHEMA, message)).<org.apache.iceberg.data.Record>build();
 		return new DataWriter<>(appender, FileFormat.PARQUET, path, spec, partition, null, table.sortOrder());
-	}
-
-	private static final class CompactionCursor {
-		private final CloseableIterator<org.apache.iceberg.data.Record> iterator;
-		private org.apache.iceberg.data.Record row;
-
-		private CompactionCursor(CloseableIterator<org.apache.iceberg.data.Record> iterator) {
-			this.iterator = iterator;
-		}
-
-		private boolean advance() {
-			if (!iterator.hasNext()) {
-				return false;
-			}
-			row = iterator.next();
-			return true;
-		}
 	}
 
 	private static void setValue(GenericRecord row, Object value) throws IOException {

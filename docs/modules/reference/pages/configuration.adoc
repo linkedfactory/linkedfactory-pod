@@ -468,6 +468,7 @@ Pod does not open value tables written without this column.
 Each batch is physically sorted in that order, and new data files record its sort-order ID.
 `IcebergRecordStore.appendSorted(records)` takes records that are already in this order and writes them without buffering, to one data file per partition that rolls at `write.target-file-size-bytes`; it rejects unsorted records and then commits nothing.
 `IcebergRecordStore.appendSorted(parts)` writes a list of such parts, each in its own thread and to its own data files, and commits the files of all parts in one append; if one part fails, it commits nothing.
+Consecutive files of a partition whose values are in ascending order are concatenated into one file of at most the target file size: their row groups are copied without decoding, with their page indexes, so that an append in parts leaves about as many files as an append in one thread.
 `KvinIceberg.appendSeries(source, series)` appends all values of the given series of another `Kvin` store in this order, fetching one series at a time.
 `KvinIceberg.appendSeries(source, series, parts)` splits the series into the given number of ranges with about the same number of series, and fetches and writes the ranges in parallel.
 `KvinIceberg.appendRecords(parts)` appends records that already have the IDs of the store's URI-ID store, in parts that are each in this order, and writes the parts in parallel.
@@ -481,6 +482,7 @@ When a partition and spec ID has F files of one tier, compaction merge-sorts the
 Each value is therefore rewritten at most once per tier.
 Files smaller than half `write.target-file-size-bytes` are eligible; output files roll at that target (128 MiB if unset).
 Each merge takes at most 128 files, or F if larger, without merging different partitions or relabeling historical specs.
+A merge of at least one million values is split into ranges of items at the pages of the files, and the ranges are merged in parallel, in at most four threads and at most two fewer than the processors; each thread reads only the pages of its range, and the files of the ranges are concatenated like the files of the parts of an append.
 Compaction preserves duplicates, series-start markers, and files referenced by existing readers and snapshots.
 Background compaction failures are logged; the appended data remains committed, and the next append starts another compaction.
 `IcebergRecordStore.compact()` runs a compaction in the compaction thread, waits for it, and throws its failures.
