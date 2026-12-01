@@ -9,6 +9,7 @@ Each benchmark class has a `main` method that takes the usual JMH arguments.
 |Benchmark |Measures
 |`KvinWriteReadBenchmark` |Write throughput and read latency of `KvinLevelDb` and `KvinIceberg`, with 1,000,000 preloaded values
 |`KvinThemeBenchmark` |A SPARQL query and a fetch of one item, for the themes `process`, `machine`, and `sensors`, on LevelDB, Iceberg, and `KvinTiered` with memtable hot stores
+|`KvinSustainedIngestionBenchmark` |Write throughput of `KvinTiered` with a memtable hot store over a whole run, with the data of the themes and archivals of full hot stores
 |`IdStoreBenchmark` |Creating URI-IDs and looking them up, in `LevelDbIdStore` and `IcebergIdStore` with and without a local copy of the mappings
 |===
 
@@ -41,7 +42,45 @@ java -cp target/test-classes:target/classes:$(cat target/benchmark-classpath.txt
 ----
 
 `KvinThemeBenchmark` has the store types `leveldb`, `iceberg`, `tiered` (all values in the hot store), `tieredArchived` (all values in the archive), and `tieredMixed` (the older half of the values in the archive).
+`KvinSustainedIngestionBenchmark` writes into one store for the whole run.
+Each writer thread writes the data of a theme in its own namespace, with times that keep increasing.
+Set the theme with `-p theme`, the number of writer threads with `-t`, and the hot store size in bytes at which an archival starts with `-p maxHotStoreSize`.
+The default runs compare `0`, which never archives, with `67108864` (64 MiB).
+The run writes its store to the temporary directory of Java; for long runs, pass `-jvmArgsAppend -Djava.io.tmpdir=<directory>` with enough free space.
+
 `IdStoreBenchmark` has the store types `leveldb`, `iceberg`, and `icebergCopy`, which is `IcebergIdStore` with a local copy of the mappings, as `KvinTiered` uses it.
+
+== Sustained ingestion results
+
+The primary score of `KvinSustainedIngestionBenchmark.put` is puts per second, and `put:tuples` is values per second.
+After each iteration, the run prints the number of archivals started so far.
+A put waits while the next hot store is also full before an archival ends.
+Use `-bm sample` to see these waits in the distribution of the put times.
+
+An example run with `-p theme=process,machine,sensors -wi 1 -w 10s -i 3 -r 10s`:
+
+[source,text]
+----
+Benchmark                                   (maxHotStoreSize)  (theme)   Mode  Cnt        Score         Error  Units
+KvinSustainedIngestionBenchmark.put                         0  process  thrpt    3       19.796 ±     102.644  ops/s
+KvinSustainedIngestionBenchmark.put:tuples                  0  process  thrpt    3     1049.172 ±    5440.149  ops/s
+KvinSustainedIngestionBenchmark.put                         0  machine  thrpt    3       18.071 ±      24.527  ops/s
+KvinSustainedIngestionBenchmark.put:tuples                  0  machine  thrpt    3    54213.380 ±   73580.227  ops/s
+KvinSustainedIngestionBenchmark.put                         0  sensors  thrpt    3     2316.824 ±    1492.121  ops/s
+KvinSustainedIngestionBenchmark.put:tuples                  0  sensors  thrpt    3  5560376.628 ± 3581090.249  ops/s
+KvinSustainedIngestionBenchmark.put                  67108864  process  thrpt    3       21.107 ±      26.000  ops/s
+KvinSustainedIngestionBenchmark.put:tuples           67108864  process  thrpt    3     1118.665 ±    1378.020  ops/s
+KvinSustainedIngestionBenchmark.put                  67108864  machine  thrpt    3       19.304 ±      27.255  ops/s
+KvinSustainedIngestionBenchmark.put:tuples           67108864  machine  thrpt    3    57912.462 ±   81764.537  ops/s
+KvinSustainedIngestionBenchmark.put                  67108864  sensors  thrpt    3      282.299 ±     708.828  ops/s
+KvinSustainedIngestionBenchmark.put:tuples           67108864  sensors  thrpt    3   677518.188 ± 1701187.592  ops/s
+----
+
+The throughput rises during the first iterations, so the error intervals of short runs are wide.
+The `sensors` theme creates no new items after its first put.
+The `process` and `machine` themes create a new item with every put, and each of these puts writes the new URI-ID to the Iceberg ID tables of the archive.
+In this run, they write about 100 times fewer values per second than `sensors` without archival.
+With a maximum hot store size, `sensors` writes faster than the archival copies the values, so its puts wait for the archivals.
 
 == URI-ID store results
 
