@@ -66,6 +66,13 @@ public class KvinTiered implements Kvin {
 	protected IdStore sharedIds;
 	// the size in bytes at which the hot store is archived, 0 for no limit
 	protected final long maxHotStoreSize;
+	/**
+	 * The most threads that archive a hot store: two less than the processors, so that writes
+	 * and compactions keep processors, but at most four.
+	 */
+	static final int ARCHIVE_THREADS = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() - 2));
+	// the bytes of a hot store per archival thread
+	static final long ARCHIVE_PART_BYTES = 16L * 1024 * 1024;
 	// time after a failed archival before a full hot store starts the next one
 	long archivalRetryDelayNanos = TimeUnit.MINUTES.toNanos(1);
 
@@ -370,13 +377,22 @@ public class KvinTiered implements Kvin {
 	private void archive(HotStore store) {
 		if (archiveStore instanceof KvinIceberg icebergStore) {
 			try (IExtendedIterator<KvinTuple> series = store.fetchLatest()) {
-				icebergStore.appendSeries(store, series);
+				icebergStore.appendSeries(store, series, archiveParts(store.sizeInBytes()));
 			}
 		} else {
 			try (IExtendedIterator<KvinTuple> tuples = store.fetchAll()) {
 				archiveStore.put(tuples);
 			}
 		}
+	}
+
+	/**
+	 * Returns the number of threads that archive a hot store of the given size: one per
+	 * {@link #ARCHIVE_PART_BYTES}, so that small hot stores are archived to few files, but at
+	 * most {@link #ARCHIVE_THREADS}.
+	 */
+	static int archiveParts(long hotStoreBytes) {
+		return (int) Math.max(1, Math.min(ARCHIVE_THREADS, hotStoreBytes / ARCHIVE_PART_BYTES));
 	}
 
 	private void scheduleCyclicArchival() {

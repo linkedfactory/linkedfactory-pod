@@ -760,6 +760,34 @@ public class KvinIcebergTest {
 	}
 
 	@Test
+	public void appendsTheSeriesInSeveralPartsInParallel() throws Exception {
+		java.nio.file.Path sourceDirectory = directory.toPath().resolve("source");
+		List<URI> items = new ArrayList<>();
+		try (var source = new io.github.linkedfactory.core.kvin.memtable.KvinMemTable(sourceDirectory)) {
+			for (int i = 0; i < 10; i++) {
+				URI sourceItem = URIs.createURI("urn:test:parts:" + i);
+				items.add(sourceItem);
+				for (int time = 1; time <= 20; time++) {
+					source.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, sourceItem, property, time, i * 100 + time));
+				}
+			}
+			store.appendSeries(source, source.fetchLatest().toList(), 3);
+		}
+
+		for (int i = 0; i < items.size(); i++) {
+			List<KvinTuple> values = store.fetch(items.get(i), property, null, 0).toList();
+			assertEquals(20, values.size());
+			assertEquals(20L, values.getFirst().time);
+			assertEquals(i * 100 + 20, values.getFirst().value);
+		}
+		// one data file per part
+		try (CloseableIterable<FileScanTask> tasks = valueTable().newScan().planFiles()) {
+			assertEquals(3, java.util.stream.StreamSupport.stream(tasks.spliterator(), false).count());
+		}
+		assertThrows(IllegalArgumentException.class, () -> store.appendSeries(store, List.of(), 0));
+	}
+
+	@Test
 	public void appendsSeriesInTheOrderOfItsIds() throws Exception {
 		URI otherProperty = URIs.createURI("urn:test:other-property");
 		// the archive knows the other item first, so it has the lower ID

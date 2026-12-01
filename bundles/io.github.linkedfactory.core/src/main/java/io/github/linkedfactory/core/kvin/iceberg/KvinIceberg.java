@@ -158,7 +158,21 @@ public class KvinIceberg implements Kvin {
 	 * an {@link IcebergRecordStore}, the values are therefore written to sorted data files
 	 * without sorting them in memory, see {@link IcebergRecordStore#appendSorted(Iterable)}.
 	 */
-	public synchronized void appendSeries(Kvin source, Iterable<KvinTuple> series) {
+	public void appendSeries(Kvin source, Iterable<KvinTuple> series) {
+		appendSeries(source, series, 1);
+	}
+
+	/**
+	 * Appends all values of the given series of another store like
+	 * {@link #appendSeries(Kvin, Iterable)}, but splits the series into the given number of
+	 * contiguous ranges with about the same number of series, which are fetched and written in
+	 * parallel, each to its own data files, see {@link IcebergRecordStore#appendSorted(List)}.
+	 * Other record stores write the series in one thread.
+	 */
+	public synchronized void appendSeries(Kvin source, Iterable<KvinTuple> series, int parts) {
+		if (parts < 1) {
+			throw new IllegalArgumentException("The number of parts must be positive: " + parts);
+		}
 		List<KvinTuple> keys = new ArrayList<>();
 		series.forEach(keys::add);
 		if (keys.isEmpty()) {
@@ -175,10 +189,21 @@ public class KvinIceberg implements Kvin {
 				.sorted(Comparator.comparingLong(Series::contextId).thenComparingLong(Series::itemId)
 						.thenComparingLong(Series::propertyId))
 				.toList();
-		try (SeriesRecords records = new SeriesRecords(source, sorted)) {
-			if (recordStore instanceof IcebergRecordStore iceberg) {
-				iceberg.appendSorted(() -> records);
-			} else {
+		if (recordStore instanceof IcebergRecordStore iceberg) {
+			// contiguous ranges of the series, written in parallel
+			parts = Math.min(parts, sorted.size());
+			List<SeriesRecords> records = new ArrayList<>(parts);
+			try {
+				for (int part = 0; part < parts; part++) {
+					records.add(new SeriesRecords(source,
+							sorted.subList(part * sorted.size() / parts, (part + 1) * sorted.size() / parts)));
+				}
+				iceberg.appendSorted(records.stream().<Iterable<KvinRecord>>map(r -> () -> r).toList());
+			} finally {
+				records.forEach(SeriesRecords::close);
+			}
+		} else {
+			try (SeriesRecords records = new SeriesRecords(source, sorted)) {
 				recordStore.put(() -> records);
 			}
 		}

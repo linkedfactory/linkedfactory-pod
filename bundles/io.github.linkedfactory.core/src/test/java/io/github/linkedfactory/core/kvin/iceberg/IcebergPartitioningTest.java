@@ -497,6 +497,45 @@ public class IcebergPartitioningTest {
 	}
 
 	@Test
+	public void appendSortedWritesThePartsInParallelAndCommitsThemTogether() throws Exception {
+		try (var store = new IcebergRecordStore(root().toString())) {
+			table().updateProperties().set("kvin.compaction.min-files", "1000").commit();
+			List<KvinRecord> input = sortedRecords();
+			int third = input.size() / 3;
+			store.appendSorted(List.of(input.subList(0, third), input.subList(third, 2 * third),
+					input.subList(2 * third, input.size())));
+
+			Table table = table();
+			assertEquals("one commit", 1, java.util.stream.StreamSupport.stream(table.snapshots().spliterator(), false).count());
+			assertValidFiles();
+			assertEquals(List.of(29L, 25L, 21L, 17L, 13L, 9L, 5L, 1L), times(store, 1, 2, 0));
+			assertEquals(List.of(29L, 25L, 21L, 17L, 13L, 9L, 5L, 1L), times(store, 3, 3, 4));
+			long rows = 0;
+			for (DataFile file : files()) {
+				rows += file.recordCount();
+			}
+			assertEquals(input.size(), rows);
+		}
+	}
+
+	@Test
+	public void appendSortedCommitsNoPartIfOnePartFails() throws Exception {
+		try (var store = new IcebergRecordStore(root().toString())) {
+			List<KvinRecord> input = sortedRecords();
+			List<KvinRecord> unsorted = new ArrayList<>(input.subList(10, 20));
+			java.util.Collections.reverse(unsorted);
+			assertThrows(IllegalArgumentException.class,
+					() -> store.appendSorted(List.of(input.subList(0, 10), unsorted, input.subList(20, input.size()))));
+
+			assertTrue(files().isEmpty());
+			try (var data = Files.walk(root().resolve("iceberg"))) {
+				assertEquals("the files of all parts are removed", 0,
+						data.filter(path -> path.toString().endsWith(".parquet")).count());
+			}
+		}
+	}
+
+	@Test
 	public void appendSortedRejectsUnsortedRecords() throws Exception {
 		try (var store = new IcebergRecordStore(root().toString())) {
 			List<KvinRecord> input = new ArrayList<>(sortedRecords());
