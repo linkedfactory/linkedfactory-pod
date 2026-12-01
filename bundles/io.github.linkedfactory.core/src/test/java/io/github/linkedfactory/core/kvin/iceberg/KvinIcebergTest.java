@@ -410,6 +410,8 @@ public class KvinIcebergTest {
 			List<Table> tables = storeTables();
 			for (Table table : tables) {
 				assertEquals("true", table.io().properties().get(CatalogProperties.IO_MANIFEST_CACHE_ENABLED));
+				// the lookup tables of the URI-IDs see the commits of the flushes only after a refresh
+				table.refresh();
 				ManifestFiles.dropCache(table.io());
 				try (var files = table.newScan().planFiles()) {
 					assertTrue(files.iterator().hasNext());

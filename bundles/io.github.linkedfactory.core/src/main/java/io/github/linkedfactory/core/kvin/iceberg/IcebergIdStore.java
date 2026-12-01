@@ -9,6 +9,7 @@ import net.enilink.komma.core.URIs;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.ManifestFiles;
@@ -77,6 +78,18 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * automatically, flushing a previous allocator before switching writers.
  * Pending batches automatically flush at 8192 mappings.</p>
  *
+ * <p>A flush commits the mappings without holding the lock of lookups and allocations, so that
+ * other threads go on meanwhile; the mappings it commits are still found. At most one flush
+ * commits at a time. A flush whose mappings are committed by the running one waits for it, and
+ * the mappings staged meanwhile are committed together by the next one, so that concurrent
+ * flushes share commits. Each flush returns once the mappings staged before it are committed.</p>
+ *
+ * <p>With a local copy of the mappings, see {@link KvinIcebergOptions.Builder#idCacheDirectory},
+ * the copy also records the snapshot of each table up to which it has all mappings. Own appends
+ * and compactions keep it complete, and the appends of other processes are copied from their
+ * data files. A URI that a complete copy does not have is not in the table, so looking up a new
+ * URI reads no data files.</p>
+ *
  * <p>Each flush appends a small data file to the tables of the new mappings. After an append,
  * tiered compaction runs in a background thread, one compaction at a time per store: a file's
  * tier is {@code floor(log_F(recordCount))}, where F is the table property
@@ -99,6 +112,8 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	// the field ID of the id column
 	private static final int ID_FIELD = 1;
 	private static final long NO_SNAPSHOT = -1L;
+	// the number of mappings that are written to the local copy at once when it copies a table
+	private static final int MIRROR_COPY_BATCH = 10_000;
 	private static final SortOrder ID_SORT_ORDER = SortOrder.builderFor(ID_SCHEMA).asc("id").build();
 	static final String COMPACTION_MIN_FILES = "kvin.compaction.min-files";
 	static final int DEFAULT_COMPACTION_MIN_FILES = 8;
@@ -135,9 +150,16 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	private final Coordinator coordinator;
 	@SuppressWarnings("unchecked")
 	private final Map<URI, Long>[] pending = new Map[]{new HashMap<>(), new HashMap<>(), new HashMap<>()};
+	// the mappings that the running flush commits; lookups still find them
+	@SuppressWarnings("unchecked")
+	private final Map<URI, Long>[] committing = new Map[]{new HashMap<>(), new HashMap<>(), new HashMap<>()};
 	private FileChannel channel;
 	private java.nio.channels.FileLock lock;
 	private int pendingCount;
+	// whether a flush commits mappings; at most one flush commits at a time
+	private boolean flushing;
+	// the number of mappings that were staged, and the number of them that are committed
+	private long stagedMappings, committedMappings;
 	private volatile boolean closed;
 	// runs one compaction or snapshot expiry at a time; requests while one is queued are coalesced
 	private final ExecutorService compactor = Executors.newSingleThreadExecutor(task -> {
@@ -146,6 +168,10 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		return thread;
 	});
 	private final AtomicBoolean compactionScheduled = new AtomicBoolean();
+	// runs before a flush commits, without the monitor, for tests
+	volatile Runnable beforeCommit;
+	// the data files that lookups and the local copy read, for tests
+	private final java.util.concurrent.atomic.AtomicLong dataFileReads = new java.util.concurrent.atomic.AtomicLong();
 	// the local copy of the committed mappings, or null
 	private final LocalIdMirror mirror;
 
@@ -217,7 +243,9 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 						// a separate instance, so that compaction neither shares state with nor blocks lookups
 						Table compactionTable = tables.load(location);
 						enableManifestCaching(compactionTable);
-						ids[kind] = new IdTable(kind, names[kind], table, compactionTable);
+						Table appendTable = tables.load(location);
+						enableManifestCaching(appendTable);
+						ids[kind] = new IdTable(kind, names[kind], table, compactionTable, appendTable);
 					}
 				}
 			}
@@ -272,8 +300,8 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		if (coordinator.writer == this) {
 			return;
 		}
-		if (coordinator.writer != null) {
-			coordinator.writer.flush();
+		while (coordinator.writer != null && coordinator.writer != this) {
+			coordinator.writer.flushAll();
 		}
 		try {
 			channel = openLockFile();
@@ -312,10 +340,10 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 				beginAllocation();
 			}
 			int k = index(kind);
-			List<URI> unstaged = uris.stream().filter(uri -> !pending[k].containsKey(uri)).toList();
+			List<URI> unstaged = uris.stream().filter(uri -> staged(k, uri) == null).toList();
 			Map<URI, Long> result = ids[k].resolveIds(unstaged);
 			for (URI uri : uris) {
-				Long staged = pending[k].get(uri);
+				Long staged = staged(k, uri);
 				if (staged != null) {
 					result.put(uri, staged);
 				}
@@ -323,12 +351,17 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 					ids[k].ensureNextId();
 					long id = ++ids[k].nextId;
 					pending[k].put(uri, id);
+					stagedMappings++;
 					result.put(uri, id);
-					if (++pendingCount == BATCH_SIZE) {
-						// Keep the lock: lookups for the rest of this batch must stay valid.
-						flushPending(false);
+					if (++pendingCount >= BATCH_SIZE && !flushing) {
+						// Keep the monitor and the lock: lookups for the rest of this batch must stay valid.
+						commitPending(false);
 					}
 				}
+			}
+			if (pendingCount >= BATCH_SIZE) {
+				// a flush was running, so the mappings are committed after it
+				flush();
 			}
 			return result;
 		}
@@ -337,6 +370,14 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	@Override
 	public URI getUri(long id, IdKind kind) {
 		return getUris(Set.of(id), kind).get(id);
+	}
+
+	/**
+	 * Returns the ID of a mapping that is staged or committed by the running flush, or null.
+	 */
+	private Long staged(int k, URI uri) {
+		Long id = pending[k].get(uri);
+		return id != null ? id : committing[k].get(uri);
 	}
 
 	URI cachedUri(long id, IdKind kind) {
@@ -356,11 +397,13 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			Set<Long> requested = new HashSet<>(requestedIds);
 			Map<Long, URI> result = new HashMap<>();
 			int k = index(kind);
-			pending[k].forEach((uri, id) -> {
-				if (requested.contains(id)) {
-					result.put(id, uri);
-				}
-			});
+			for (Map<URI, Long> staged : List.of(pending[k], committing[k])) {
+				staged.forEach((uri, id) -> {
+					if (requested.contains(id)) {
+						result.put(id, uri);
+					}
+				});
+			}
 			Set<Long> missing = new HashSet<>(requested);
 			missing.removeAll(result.keySet());
 			result.putAll(ids[k].resolveUris(missing));
@@ -368,28 +411,132 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		}
 	}
 
+	/**
+	 * Commits the mappings that were staged before this call. If a flush commits mappings,
+	 * waits for it, and commits the mappings that were staged meanwhile together, so that
+	 * concurrent flushes share commits. The mappings are committed without holding the
+	 * monitor, so that lookups and allocations of other threads go on meanwhile.
+	 */
 	@Override
 	public void flush() {
 		synchronized (coordinator) {
 			ensureOpen();
-			flushPending(true);
+			long staged = stagedMappings;
+			boolean interrupted = false;
+			try {
+				while (flushing && committedMappings < staged) {
+					try {
+						coordinator.wait();
+					} catch (InterruptedException e) {
+						interrupted = true;
+					}
+				}
+			} finally {
+				if (interrupted) {
+					Thread.currentThread().interrupt();
+				}
+			}
+			if (committedMappings >= staged || pendingCount == 0) {
+				releaseIfIdle();
+				return;
+			}
+			prepareCommit();
+		}
+		commitPrepared(true);
+	}
+
+	/**
+	 * Flushes until no mappings are staged.
+	 */
+	private void flushAll() {
+		synchronized (coordinator) {
+			while (pendingCount > 0 || flushing) {
+				flush();
+			}
+			releaseIfIdle();
 		}
 	}
 
-	private void flushPending(boolean release) {
+	/**
+	 * Commits the pending mappings. Requires that no flush is running.
+	 *
+	 * @param release whether to release the allocation lock if no mappings are staged afterwards
+	 */
+	private void commitPending(boolean release) {
+		prepareCommit();
+		commitPrepared(release);
+	}
+
+	/**
+	 * Moves the pending mappings to the mappings that are committed. Requires the monitor and
+	 * that no flush is running.
+	 */
+	private void prepareCommit() {
+		flushing = true;
+		for (int k = 0; k < ids.length; k++) {
+			committing[k].putAll(pending[k]);
+			pending[k].clear();
+		}
+		pendingCount = 0;
+	}
+
+	/**
+	 * Commits the prepared mappings. Called with or without the monitor; only the flushing
+	 * thread uses the tables of the appends.
+	 */
+	private void commitPrepared(boolean release) {
+		long committed;
+		synchronized (coordinator) {
+			committed = stagedMappings - pendingCount;
+		}
+		Snapshot[] snapshots = new Snapshot[ids.length];
+		IOException failure = null;
+		RuntimeException runtimeFailure = null;
+		int k = 0;
 		try {
-			for (int k = 0; k < ids.length; k++) {
-				ids[k].append(pending[k]);
-				pendingCount -= pending[k].size();
-				pending[k].clear();
+			Runnable hook = beforeCommit;
+			if (hook != null) {
+				hook.run();
+			}
+			for (; k < ids.length; k++) {
+				snapshots[k] = ids[k].append(committing[k]);
 			}
 		} catch (IOException e) {
-			throw new UncheckedIOException("Unable to flush Iceberg IDs", e);
-		} finally {
-			// Keep the lock after a failed append: published IDs must never be reassigned.
-			if (release && pendingCount == 0) {
-				releaseAllocation();
+			failure = e;
+		} catch (RuntimeException e) {
+			runtimeFailure = e;
+		}
+		synchronized (coordinator) {
+			for (int table = 0; table < ids.length; table++) {
+				if (table < k) {
+					ids[table].committed(committing[table], snapshots[table]);
+				} else {
+					// Keep the lock after a failed append: published IDs must never be reassigned.
+					pending[table].putAll(committing[table]);
+					pendingCount += committing[table].size();
+				}
+				committing[table].clear();
 			}
+			if (k == ids.length) {
+				committedMappings = Math.max(committedMappings, committed);
+			}
+			flushing = false;
+			coordinator.notifyAll();
+			if (release) {
+				releaseIfIdle();
+			}
+		}
+		if (failure != null) {
+			throw new UncheckedIOException("Unable to flush Iceberg IDs", failure);
+		}
+		if (runtimeFailure != null) {
+			throw runtimeFailure;
+		}
+	}
+
+	private void releaseIfIdle() {
+		if (pendingCount == 0 && !flushing && coordinator.writer == this) {
+			releaseAllocation();
 		}
 	}
 
@@ -421,7 +568,7 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			if (closed) {
 				return;
 			}
-			flush();
+			flushAll();
 			closed = true;
 		}
 		compactor.shutdown();
@@ -435,6 +582,7 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		for (IdTable idTable : ids) {
 			ManifestFiles.dropCache(idTable.table.io());
 			ManifestFiles.dropCache(idTable.compactionTable.io());
+			ManifestFiles.dropCache(idTable.appendTable.io());
 		}
 		if (mirror != null) {
 			try {
@@ -507,6 +655,23 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			}
 			return expired;
 		});
+	}
+
+	/**
+	 * Returns the number of data files of the ID tables that lookups and the local copy read,
+	 * for tests.
+	 */
+	long dataFileReads() {
+		return dataFileReads.get();
+	}
+
+	/**
+	 * Returns the number of staged mappings that no flush commits yet, for tests.
+	 */
+	int pendingMappings() {
+		synchronized (coordinator) {
+			return pendingCount;
+		}
 	}
 
 	/**
@@ -599,6 +764,8 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		final String name;
 		final Table table;
 		final Table compactionTable;
+		// the table of the appends, which the flushing thread uses without the monitor
+		final Table appendTable;
 
 		final Cache<URI, Long> forward = CacheBuilder.newBuilder().maximumSize(ID_CACHE_SIZE).build();
 
@@ -613,11 +780,12 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		final Set<String> absent = new HashSet<>();
 		long absentSnapshot = NO_SNAPSHOT;
 
-		IdTable(int index, String name, Table table, Table compactionTable) {
+		IdTable(int index, String name, Table table, Table compactionTable, Table appendTable) {
 			this.index = index;
 			this.name = name;
 			this.table = table;
 			this.compactionTable = compactionTable;
+			this.appendTable = appendTable;
 		}
 
 		void refresh() {
@@ -700,6 +868,22 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 					forward.put(uri, id);
 					reverse.put(id, uri);
 				});
+			}
+
+			if (!missing.isEmpty() && mirror != null) {
+				if (refresh) {
+					table.refresh();
+					refresh = false;
+				}
+				if (catchUpMirror()) {
+					// the copy has all mappings of the current snapshot, so the other URIs are not in the table
+					fromMirror(() -> mirror.ids(index, missing.values())).forEach((uri, id) -> {
+						result.put(uri, id);
+						forward.put(uri, id);
+						reverse.put(id, uri);
+					});
+					return result;
+				}
 			}
 
 			if (!missing.isEmpty()) {
@@ -809,13 +993,154 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		}
 
 		private void toMirror(Map<URI, Long> mappings) {
+			toMirror(mappings, null);
+		}
+
+		/**
+		 * Adds the mappings to the local copy, and records that it has all mappings of the given
+		 * snapshot unless it is null.
+		 */
+		private void toMirror(Map<URI, Long> mappings, Long completeSnapshot) {
 			if (mirror == null) {
 				return;
 			}
 			try {
-				mirror.put(index, mappings);
+				mirror.put(index, mappings, completeSnapshot);
 			} catch (RuntimeException e) {
 				log.warn("Writing the local copy of the Iceberg ID table {} failed", name, e);
+			}
+		}
+
+		/**
+		 * Returns the snapshot of an own append if the local copy has all mappings of the table
+		 * with those of the append, or null. That is the case if the copy had all mappings of the
+		 * snapshot before the append, or of a snapshot before it that only compactions followed,
+		 * as compactions do not change the mappings.
+		 */
+		private Long completeAfter(Snapshot committed) {
+			if (mirror == null || committed == null) {
+				return null;
+			}
+			try {
+				Long complete = mirror.completeSnapshot(index);
+				if (complete == null) {
+					return null;
+				}
+				Long parent = committed.parentId();
+				while ((parent == null ? NO_SNAPSHOT : parent) != complete) {
+					Snapshot snapshot = parent == null ? null : appendTable.snapshot(parent);
+					if (snapshot == null || !DataOperations.REPLACE.equals(snapshot.operation())) {
+						return null;
+					}
+					parent = snapshot.parentId();
+				}
+				return committed.snapshotId();
+			} catch (RuntimeException e) {
+				log.warn("Reading the local copy of the Iceberg ID table {} failed", name, e);
+				return null;
+			}
+		}
+
+		/**
+		 * Brings the local copy up to the current snapshot of the table: adds the mappings of
+		 * the appends since the snapshot that the copy has all mappings of, or all mappings of
+		 * the table if that snapshot is unknown or no longer an ancestor of the current one.
+		 *
+		 * @return true if the copy has all mappings of the current snapshot
+		 */
+		private boolean catchUpMirror() {
+			try {
+				long current = snapshotId(table);
+				Long complete = mirror.completeSnapshot(index);
+				if (complete != null && complete == current) {
+					return true;
+				}
+				List<Snapshot> appends = complete == null ? null : appendsSince(complete);
+				if (appends == null) {
+					copyTable(current);
+				} else {
+					for (Snapshot append : appends) {
+						Map<URI, Long> mappings = new HashMap<>();
+						for (DataFile file : append.addedDataFiles(table.io())) {
+							readFile(file.location(), row -> mappings.put(URIs.createURI(row.get(1).toString()), (Long) row.get(0)));
+						}
+						mirror.put(index, mappings);
+					}
+					mirror.put(index, Map.of(), current);
+				}
+				return true;
+			} catch (IOException | RuntimeException e) {
+				log.warn("Updating the local copy of the Iceberg ID table {} failed; the table is read instead", name, e);
+				return false;
+			}
+		}
+
+		/**
+		 * Returns the appends after the given snapshot up to the current one, oldest first, or
+		 * null if the snapshot is not an ancestor of the current one, or if a snapshot between
+		 * them changed the table in another way than by an append or a compaction.
+		 */
+		private List<Snapshot> appendsSince(long complete) {
+			List<Snapshot> appends = new ArrayList<>();
+			Snapshot snapshot = table.currentSnapshot();
+			while (snapshot != null && snapshot.snapshotId() != complete) {
+				if (DataOperations.APPEND.equals(snapshot.operation())) {
+					appends.add(snapshot);
+				} else if (!DataOperations.REPLACE.equals(snapshot.operation())) {
+					return null;
+				}
+				Long parent = snapshot.parentId();
+				if (parent == null) {
+					return complete == NO_SNAPSHOT ? reversed(appends) : null;
+				}
+				snapshot = table.snapshot(parent);
+			}
+			return snapshot == null ? null : reversed(appends);
+		}
+
+		private static List<Snapshot> reversed(List<Snapshot> snapshots) {
+			java.util.Collections.reverse(snapshots);
+			return snapshots;
+		}
+
+		/**
+		 * Copies all mappings of the given snapshot into the local copy.
+		 */
+		private void copyTable(long snapshot) throws IOException {
+			long start = System.nanoTime();
+			long[] count = {0};
+			if (snapshot != NO_SNAPSHOT) {
+				Map<URI, Long> mappings = new HashMap<>();
+				try (CloseableIterable<FileScanTask> tasks = table.newScan().useSnapshot(snapshot).planWith(IN_CALLER).planFiles()) {
+					for (FileScanTask task : tasks) {
+						scan(task, Expressions.alwaysTrue(), row -> {
+							mappings.put(URIs.createURI(row.get(1).toString()), (Long) row.get(0));
+							if (mappings.size() == MIRROR_COPY_BATCH) {
+								mirror.put(index, mappings);
+								count[0] += mappings.size();
+								mappings.clear();
+							}
+						});
+					}
+				}
+				mirror.put(index, mappings);
+				count[0] += mappings.size();
+			}
+			mirror.put(index, Map.of(), snapshot);
+			log.info("Copied {} mappings of the Iceberg ID table {} at {} into the local copy in {} ms", count[0], name, root,
+					TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
+		}
+
+		/**
+		 * Reads all rows of a data file of the table.
+		 */
+		private void readFile(String location, java.util.function.Consumer<org.apache.iceberg.data.Record> consumer) throws IOException {
+			dataFileReads.incrementAndGet();
+			try (CloseableIterable<org.apache.iceberg.data.Record> rows = Parquet.read(table.io().newInputFile(location))
+					.project(ID_SCHEMA).createReaderFunc(schema -> GenericParquetReaders.buildReader(ID_SCHEMA, schema)).build()) {
+				for (org.apache.iceberg.data.Record row : rows) {
+					consumer.accept(row);
+				}
 			}
 		}
 
@@ -830,6 +1155,7 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		}
 
 		private void scan(FileScanTask task, Expression filter, java.util.function.Consumer<org.apache.iceberg.data.Record> consumer) throws IOException {
+			dataFileReads.incrementAndGet();
 			if (!task.deletes().isEmpty()) {
 				throw new IllegalStateException("Iceberg delete files are not supported by KvinIceberg ID reads");
 			}
@@ -841,15 +1167,21 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			}
 		}
 
-		void append(Map<URI, Long> mappings) throws IOException {
+		/**
+		 * Writes and commits a data file with the mappings, and copies them into the caches and
+		 * the local copy. Runs without the monitor, so it uses only the table of the appends.
+		 *
+		 * @return the snapshot of the commit, or null if there are no mappings
+		 */
+		Snapshot append(Map<URI, Long> mappings) throws IOException {
 			if (mappings.isEmpty()) {
-				return;
+				return null;
 			}
 
 			String path = root.resolve("iceberg-ids/data/" + UUID.randomUUID() + ".parquet");
 			double uriBytes = mappings.keySet().stream()
 					.mapToInt(uri -> uri.toString().getBytes(StandardCharsets.UTF_8).length).average().orElse(0);
-			DataWriter<org.apache.iceberg.data.Record> writer = newWriter(table, path, mappings.size(), uriBytes);
+			DataWriter<org.apache.iceberg.data.Record> writer = newWriter(appendTable, path, mappings.size(), uriBytes);
 			try (writer) {
 				// sorted by ID, so that compaction merges the file without sorting it
 				List<Map.Entry<URI, Long>> sorted = new ArrayList<>(mappings.entrySet());
@@ -862,21 +1194,32 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 				}
 			}
 
-			commitIdAppend(writer.toDataFile());
+			Snapshot committed = commitIdAppend(writer.toDataFile());
 			scheduleCompaction();
 
 			// only committed mappings are copied
-			toMirror(mappings);
+			toMirror(mappings, completeAfter(committed));
 			for (Map.Entry<URI, Long> entry : mappings.entrySet()) {
 				forward.put(entry.getKey(), entry.getValue());
 				reverse.put(entry.getValue(), entry.getKey());
-				nextId = Math.max(nextId, entry.getValue());
 			}
+			return committed;
+		}
 
+		/**
+		 * Records that the mappings are committed with the given snapshot. Requires the monitor.
+		 */
+		void committed(Map<URI, Long> mappings, Snapshot snapshot) {
+			if (snapshot == null) {
+				return;
+			}
+			for (long id : mappings.values()) {
+				nextId = Math.max(nextId, id);
+			}
 			// other processes append only under the allocation lock, and a concurrent
 			// compaction does not change the largest ID
 			if (nextIdInitialized) {
-				nextIdSnapshot = snapshotId(table);
+				nextIdSnapshot = snapshot.snapshotId();
 			}
 		}
 
@@ -1021,14 +1364,17 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			}
 		}
 
-		private void commitIdAppend(DataFile file) {
+		/**
+		 * Commits the file and returns the snapshot of the commit.
+		 */
+		private Snapshot commitIdAppend(DataFile file) {
 			for (int attempt = 1; attempt <= MAX_COMMIT_RETRIES; attempt++) {
 				try {
 					synchronized (coordinator.commits) {
-						table.refresh();
-						table.newAppend().scanManifestsWith(IN_CALLER).appendFile(file).commit();
+						appendTable.refresh();
+						appendTable.newAppend().scanManifestsWith(IN_CALLER).appendFile(file).commit();
+						return appendTable.currentSnapshot();
 					}
-					return;
 				} catch (CommitFailedException e) {
 					if (attempt == MAX_COMMIT_RETRIES) {
 						throw e;
@@ -1037,6 +1383,7 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 					log.warn("Iceberg ID append conflicted; retrying ({}/{})", attempt, MAX_COMMIT_RETRIES);
 				}
 			}
+			throw new IllegalStateException("No commit attempt for Iceberg ID table " + name);
 		}
 	}
 

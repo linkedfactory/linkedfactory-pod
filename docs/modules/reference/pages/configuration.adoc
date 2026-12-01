@@ -287,6 +287,10 @@ Location-based constructors take the archive root and preserve the existing dire
 `KvinIceberg`, `IcebergRecordStore`, and `IcebergIdStore` also take a `KvinIcebergOptions` object with all settings of the service configuration; the URI-ID store uses only its location, its Hadoop properties, and its ID cache directory.
 `KvinIcebergOptions.Builder.idCacheDirectory(path)` names a local directory for a copy of the URI-ID mappings in LevelDB, which answers lookups without reading the URI-ID tables; by default, there is no copy.
 The copy is filled with the mappings that the store writes or reads, and is cleared if the URI-ID tables at the archive location were replaced.
+The copy also records up to which commit of each URI-ID table it has all mappings.
+While the copy is complete, looking up a URI that is not in it reads no data files of the URI-ID tables, so creating a new ID reads none either.
+The store keeps the copy complete with its own flushes, and adds the mappings that other processes committed from their files at the next lookup.
+A copy without this record, for example one of an earlier version, is filled once with all mappings of the URI-ID tables.
 Only one process can use the directory; another process reads its IDs from the URI-ID tables.
 `KvinTiered` takes such an object for its archive; its location is the archive location, and its cleanup interval is ignored.
 If the object names no ID cache directory, `KvinTiered` keeps the copy in `id-cache/` of its directory.
@@ -428,6 +432,9 @@ Instances within the same JVM coordinate automatically, flushing the previous wr
 The facade resolves IDs in batches and flushes mappings before passing records to the record store, keeping pending mappings and record buffers bounded.
 A flush failure retains the allocation lock and pending mappings for retry, preventing reassignment of IDs already handed to callers.
 Each flush adds one data file to each URI-ID table with new mappings.
+A flush commits without blocking the lookups and allocations of other threads.
+Flushes that start while another one commits wait for it, and the mappings staged meanwhile are committed together, so concurrent puts share commits.
+Each flush returns once the mappings staged before it are committed.
 Stores in the same JVM commit these files and the compactions one at a time.
 After a flush, the URI-ID tables are compacted in a background thread, like the value table: when a table has as many files of one tier as its property `kvin.compaction.min-files` (default 8), they are merged into one file, so the number of files grows only logarithmically with the number of mappings.
 `compact()` of `IcebergIdStore` runs the compaction and throws its failures; failures of the background compaction are logged, and the mappings stay unchanged.
