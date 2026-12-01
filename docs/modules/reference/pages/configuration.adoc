@@ -442,8 +442,10 @@ After a flush, the URI-ID tables are compacted in a background thread, like the 
 The files of the URI-ID tables are sorted by ID and have row groups of 1 MB with a Bloom filter for the URIs.
 The Bloom filter of a row group is sized for its number of URIs with a false positive rate of 0.01%, so that a lookup of a batch of URIs reads few row groups; for URIs of 45 bytes, a filter has 64 KB.
 Files of earlier versions are sorted when they are merged.
-The URI-ID tables set `write.metadata.delete-after-commit.enabled` to `true` and `write.metadata.previous-versions-max` to `10`, so that each commit deletes the oldest metadata files.
-Tables of earlier versions get these properties when they are opened; a property that is already set keeps its value.
+The URI-ID tables set `write.metadata.previous-versions-max` to `10`, and each commit of the store deletes the metadata files that drop out of these versions.
+The store deletes them itself and sets `write.metadata.delete-after-commit.enabled` to `false`, because Iceberg would delete them in a pool of threads whose end it waits for in steps of up to 10 ms, which takes longer than a commit of the small URI-ID tables.
+For the same reason, the store writes the manifests of its commits without a pool of threads.
+Tables of earlier versions get these properties when they are opened; a `write.metadata.previous-versions-max` that is already set keeps its value.
 
 `IdStore.getIds(uris, kind, createIfNotExists)` and `getUris(ids, kind)` return maps keyed by distinct inputs, without a result-order guarantee.
 Unknown URIs are omitted when creation is disabled; unknown reverse IDs raise an error.
