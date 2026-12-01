@@ -3,6 +3,7 @@ package io.github.linkedfactory.core.kvin.iceberg;
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
 import io.github.linkedfactory.core.kvin.Record;
+import io.github.linkedfactory.core.kvin.records.KvinRecord;
 import net.enilink.commons.iterator.IExtendedIterator;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
@@ -757,6 +758,65 @@ public class KvinIcebergTest {
 		store.close();
 		FileUtils.deleteDirectory(directory.toPath().resolve("iceberg-ids").toFile());
 		assertThrows(UncheckedIOException.class, () -> new KvinIceberg(directory.toString()));
+	}
+
+	@Test
+	public void fetchesWhileRecordsAreAppended() throws Exception {
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, item, property, 1, "stored"));
+		var ids = store.getIdStore();
+		long contextId = ids.getId(Kvin.DEFAULT_CONTEXT, io.github.linkedfactory.core.kvin.ids.IdKind.CONTEXT, true);
+		long otherId = ids.getId(other, io.github.linkedfactory.core.kvin.ids.IdKind.ITEM, true);
+		long propertyId = ids.getId(property, io.github.linkedfactory.core.kvin.ids.IdKind.PROPERTY, true);
+		ids.flush();
+
+		var inAppend = new java.util.concurrent.CountDownLatch(1);
+		var release = new java.util.concurrent.CountDownLatch(1);
+		// a part whose second record is only returned when the test releases it
+		Iterable<KvinRecord> part = () -> new java.util.Iterator<>() {
+			int returned;
+
+			@Override
+			public boolean hasNext() {
+				if (returned == 1) {
+					inAppend.countDown();
+					try {
+						release.await();
+					} catch (InterruptedException e) {
+						Thread.currentThread().interrupt();
+					}
+				}
+				return returned < 2;
+			}
+
+			@Override
+			public KvinRecord next() {
+				return new KvinRecord(contextId, otherId, propertyId, 2 - returned++, 0, "appended");
+			}
+		};
+		var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+		try {
+			var append = executor.submit(() -> store.appendRecords(List.of(part)));
+			assertTrue(inAppend.await(10, java.util.concurrent.TimeUnit.SECONDS));
+
+			// the running append does not block fetches
+			var reader = java.util.concurrent.Executors.newSingleThreadExecutor();
+			try {
+				var fetched = reader.submit(() -> store.fetch(item, property, null, 0).toList());
+				assertEquals("stored", fetched.get(10, java.util.concurrent.TimeUnit.SECONDS).getFirst().value);
+				var properties = reader.submit(() -> store.properties(item, null).toList());
+				assertEquals(List.of(property), properties.get(10, java.util.concurrent.TimeUnit.SECONDS));
+				assertTrue(store.fetch(other, property, null, 0).toList().isEmpty());
+			} finally {
+				reader.shutdownNow();
+			}
+
+			release.countDown();
+			append.get(10, java.util.concurrent.TimeUnit.SECONDS);
+		} finally {
+			release.countDown();
+			executor.shutdownNow();
+		}
+		assertEquals(List.of(2L, 1L), store.fetch(other, property, null, 0).toList().stream().map(t -> t.time).toList());
 	}
 
 	@Test

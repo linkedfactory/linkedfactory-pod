@@ -168,9 +168,15 @@ public class IcebergRecordStore implements KvinRecordStore {
 	private final Object commitLock = new Object();
 	private volatile boolean closed;
 	private final Duration retentionPeriod;
-	// Data files of the current snapshot, planned once per snapshot and filtered per fetch.
-	private long plannedSnapshotId = -1;
-	private List<FileScanTask> plannedFiles = List.of();
+	/*
+	 * Data files of the current snapshot, planned once per snapshot and filtered per fetch.
+	 * Fetches run concurrently with each other and with writes, so the snapshot and its files
+	 * are replaced together.
+	 */
+	private record PlannedFiles(long snapshotId, List<FileScanTask> files) {
+	}
+
+	private volatile PlannedFiles plannedFiles = new PlannedFiles(-1, List.of());
 
 	public IcebergRecordStore(String archiveLocation) {
 		this(archiveLocation, null);
@@ -1103,21 +1109,27 @@ public class IcebergRecordStore implements KvinRecordStore {
 		if (snapshot == null) {
 			return List.of();
 		}
-		if (snapshot.snapshotId() != plannedSnapshotId) {
+		PlannedFiles planned = plannedFiles;
+		if (snapshot.snapshotId() != planned.snapshotId()) {
 			List<FileScanTask> tasks = new ArrayList<>();
-			try (CloseableIterable<FileScanTask> planned = table.newScan().useSnapshot(snapshot.snapshotId())
+			try (CloseableIterable<FileScanTask> scan = table.newScan().useSnapshot(snapshot.snapshotId())
 					.includeColumnStats(FETCH_STATS_COLUMNS).planFiles()) {
-				planned.forEach(tasks::add);
+				scan.forEach(tasks::add);
 			} catch (IOException e) {
 				throw new UncheckedIOException(e);
 			}
-			plannedFiles = List.copyOf(tasks);
-			plannedSnapshotId = snapshot.snapshotId();
+			planned = new PlannedFiles(snapshot.snapshotId(), List.copyOf(tasks));
+			plannedFiles = planned;
 		}
-		return plannedFiles;
+		return planned.files();
 	}
 
-	private synchronized IExtendedIterator<KvinRecord> fetchRows(List<Long> items, List<Long> properties, Long context, Long end, Long begin, long limit) {
+	/*
+	 * Not synchronized, so that fetches do not wait for writes such as an archival, which hold
+	 * the monitor while they write their files: a fetch reads the current snapshot of the table,
+	 * whose operations are thread-safe, and the read caches are thread-safe.
+	 */
+	private IExtendedIterator<KvinRecord> fetchRows(List<Long> items, List<Long> properties, Long context, Long end, Long begin, long limit) {
 		if (items.isEmpty()) {
 			return NiceIterator.emptyIterator();
 		}
@@ -1660,7 +1672,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 	}
 
 	@Override
-	public synchronized IExtendedIterator<Long> properties(long itemId, Long context) {
+	public IExtendedIterator<Long> properties(long itemId, Long context) {
 		long contextId = context == null ? DEFAULT_CONTEXT : context;
 		Expression filter = Expressions.and(Expressions.equal("itemId", itemId),
 				Expressions.and(Expressions.equal("contextId", contextId), Expressions.equal("first", true)));

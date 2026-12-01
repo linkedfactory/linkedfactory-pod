@@ -295,7 +295,8 @@ public class KvinIceberg implements Kvin {
 		return fetchRows(items, properties, context, end, begin, limit, interval, op);
 	}
 
-	private synchronized IExtendedIterator<KvinTuple> fetchRows(List<URI> items, List<URI> properties, URI context,
+	// not synchronized, so that fetches do not wait for writes; the ID and record stores are thread-safe
+	private IExtendedIterator<KvinTuple> fetchRows(List<URI> items, List<URI> properties, URI context,
 			Long end, Long begin, long limit, long interval, String op) {
 		if (items.isEmpty()) {
 			return NiceIterator.emptyIterator();
