@@ -840,9 +840,9 @@ public class KvinIcebergTest {
 			assertEquals(20L, values.getFirst().time);
 			assertEquals(i * 100 + 20, values.getFirst().value);
 		}
-		// one data file per part
+		// the files of the parts are concatenated into one
 		try (CloseableIterable<FileScanTask> tasks = valueTable().newScan().planFiles()) {
-			assertEquals(3, java.util.stream.StreamSupport.stream(tasks.spliterator(), false).count());
+			assertEquals(1, java.util.stream.StreamSupport.stream(tasks.spliterator(), false).count());
 		}
 		assertThrows(IllegalArgumentException.class, () -> store.appendSeries(store, List.of(), 0));
 	}

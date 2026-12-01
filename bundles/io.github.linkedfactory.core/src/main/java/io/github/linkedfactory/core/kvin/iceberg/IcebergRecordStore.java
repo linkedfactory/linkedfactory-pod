@@ -15,6 +15,8 @@ import net.enilink.komma.core.URIs;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.MetricsConfig;
+import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.ManifestFiles;
@@ -43,6 +45,7 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.parquet.ParquetUtil;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.PropertyUtil;
@@ -154,6 +157,8 @@ public class IcebergRecordStore implements KvinRecordStore {
 	private final ArchiveLocation root;
 	// footers, page indexes, decoded pages and file handles of fetches
 	private final ReadCaches readCaches;
+	// the Hadoop configuration of the files that the store writes itself
+	private final Configuration hadoopConf;
 	private final Table table;
 	// A separate table instance, so that compaction neither shares state with nor blocks writes and reads.
 	private final Table compactionTable;
@@ -209,6 +214,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 		Function<Schema, PartitionSpec> partitioning = options.partitioning();
 		validateTableProperties(options.tableProperties());
 		Configuration conf = options.newHadoopConfiguration();
+		this.hadoopConf = conf;
 		this.readCaches = new ReadCaches(conf, options.pageCacheSize());
 
 		PartitionSpec requestedSpec = partitioning == null ? null
@@ -462,14 +468,16 @@ public class IcebergRecordStore implements KvinRecordStore {
 		validatePartitionSpec(spec);
 		long targetSize = PropertyUtil.propertyAsLong(table.properties(), TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
 				DEFAULT_COMPACTION_TARGET_SIZE);
-		List<DataFile> files = Collections.synchronizedList(new ArrayList<>());
 		List<String> paths = Collections.synchronizedList(new ArrayList<>());
 		boolean committed = false;
 		try {
+			List<DataFile> files;
 			if (parts.size() == 1) {
-				writeSorted(parts.getFirst(), spec, targetSize, files, paths);
+				List<SortedFile> written = new ArrayList<>();
+				writeSorted(parts.getFirst(), spec, targetSize, written, paths);
+				files = written.stream().map(SortedFile::file).toList();
 			} else {
-				writeSortedParts(parts, spec, targetSize, files, paths);
+				files = concatenate(writeSortedParts(parts, spec, targetSize, paths), spec, targetSize, paths);
 			}
 			if (!files.isEmpty()) {
 				commitAppend(files);
@@ -493,8 +501,8 @@ public class IcebergRecordStore implements KvinRecordStore {
 	/**
 	 * Writes the parts in threads of their own, and waits for all of them, also after a failure.
 	 */
-	private void writeSortedParts(List<? extends Iterable<KvinRecord>> parts, PartitionSpec spec, long targetSize,
-			List<DataFile> files, List<String> paths) throws IOException {
+	private List<List<SortedFile>> writeSortedParts(List<? extends Iterable<KvinRecord>> parts, PartitionSpec spec,
+			long targetSize, List<String> paths) throws IOException {
 		ExecutorService writers = Executors.newFixedThreadPool(parts.size(), task -> {
 			Thread thread = new Thread(task, "kvin-iceberg-sorted-writer");
 			thread.setDaemon(true);
@@ -502,7 +510,10 @@ public class IcebergRecordStore implements KvinRecordStore {
 		});
 		try {
 			List<Future<Void>> futures = new ArrayList<>();
+			List<List<SortedFile>> written = new ArrayList<>();
 			for (Iterable<KvinRecord> part : parts) {
+				List<SortedFile> files = new ArrayList<>();
+				written.add(files);
 				futures.add(writers.submit(() -> {
 					writeSorted(part, spec, targetSize, files, paths);
 					return null;
@@ -529,6 +540,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 			} else if (failure != null) {
 				throw new IOException(failure);
 			}
+			return written;
 		} finally {
 			writers.shutdown();
 		}
@@ -538,7 +550,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 	 * Writes sorted records to new data files, one at a time per partition, and adds the
 	 * closed files to <code>files</code>. Closes the open files after a failure.
 	 */
-	private void writeSorted(Iterable<KvinRecord> records, PartitionSpec spec, long targetSize, List<DataFile> files,
+	private void writeSorted(Iterable<KvinRecord> records, PartitionSpec spec, long targetSize, List<SortedFile> files,
 			List<String> paths) throws IOException {
 		PartitionKey key = new PartitionKey(spec, SCHEMA);
 		// the rows of different partitions interleave, so each partition has an open file
@@ -560,7 +572,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 					writer = new SortedFileWriter(spec, partition, targetSize, files, paths);
 					writers.put(partition, writer);
 				}
-				writer.write(row);
+				writer.write(row, record);
 			}
 			for (SortedFileWriter writer : writers.values()) {
 				writer.finish();
@@ -574,20 +586,130 @@ public class IcebergRecordStore implements KvinRecordStore {
 	}
 
 	/**
+	 * A data file that a sorted append wrote, with its first and its last record.
+	 */
+	private record SortedFile(DataFile file, KvinRecord first, KvinRecord last) {
+	}
+
+	/**
+	 * Concatenates the files that the parts of a sorted append wrote, so that an append writes
+	 * about as many files as with one part. The files of each partition are taken in the order
+	 * of the parts and of their writing; consecutive files whose records are in ascending
+	 * order are concatenated into one file of at most the target size. Other files are kept.
+	 *
+	 * @return the files to commit
+	 */
+	private List<DataFile> concatenate(List<List<SortedFile>> parts, PartitionSpec spec, long targetSize,
+			List<String> paths) throws IOException {
+		Map<PartitionGroup, List<SortedFile>> partitions = new LinkedHashMap<>();
+		for (List<SortedFile> part : parts) {
+			for (SortedFile file : part) {
+				PartitionGroup group = new PartitionGroup(file.file().specId(),
+						StructLikeWrapper.forType(spec.partitionType()).copyFor(file.file().partition()));
+				partitions.computeIfAbsent(group, key -> new ArrayList<>()).add(file);
+			}
+		}
+		List<DataFile> result = new ArrayList<>();
+		for (List<SortedFile> files : partitions.values()) {
+			List<SortedFile> run = new ArrayList<>();
+			long runSize = 0;
+			for (SortedFile file : files) {
+				boolean continues = !run.isEmpty() && run.getLast().last().compareTo(file.first()) < 0
+						&& runSize + file.file().fileSizeInBytes() <= targetSize;
+				if (!continues) {
+					result.add(concatenate(run, spec, paths));
+					run.clear();
+					runSize = 0;
+				}
+				run.add(file);
+				runSize += file.file().fileSizeInBytes();
+			}
+			result.add(concatenate(run, spec, paths));
+		}
+		result.removeIf(Objects::isNull);
+		return result;
+	}
+
+	/**
+	 * Concatenates the row groups of the files into one new file, without decoding them, and
+	 * removes the files. The column chunks are copied with their page indexes, so that reads
+	 * skip pages as in the files. Returns the file itself if there is only one, and null if
+	 * there is none.
+	 */
+	private DataFile concatenate(List<SortedFile> files, PartitionSpec spec, List<String> paths) throws IOException {
+		if (files.isEmpty()) {
+			return null;
+		}
+		if (files.size() == 1) {
+			return files.getFirst().file();
+		}
+		String path = root.resolve("iceberg/data/" + UUID.randomUUID() + ".parquet");
+		paths.add(path);
+		org.apache.parquet.io.OutputFile output = org.apache.parquet.hadoop.util.HadoopOutputFile.fromPath(
+				new org.apache.hadoop.fs.Path(path), hadoopConf);
+		org.apache.parquet.hadoop.metadata.FileMetaData first;
+		try (var reader = org.apache.parquet.hadoop.ParquetFileReader.open(bufferedInputFile(files.getFirst().file()))) {
+			first = reader.getFooter().getFileMetaData();
+		}
+		org.apache.parquet.schema.MessageType schema = first.getSchema();
+		var writer = new org.apache.parquet.hadoop.ParquetFileWriter(output, schema,
+				org.apache.parquet.hadoop.ParquetFileWriter.Mode.CREATE, DEFAULT_ROW_GROUP_SIZE, 0);
+		writer.start();
+		for (SortedFile file : files) {
+			org.apache.parquet.io.InputFile input = bufferedInputFile(file.file());
+			try (var reader = org.apache.parquet.hadoop.ParquetFileReader.open(input);
+			     var stream = input.newStream()) {
+				for (var block : reader.getFooter().getBlocks()) {
+					writer.startBlock(block.getRowCount());
+					for (var chunk : block.getColumns()) {
+						writer.appendColumnChunk(schema.getColumnDescription(chunk.getPath().toArray()), stream, chunk,
+								reader.readBloomFilter(chunk), reader.readColumnIndex(chunk), reader.readOffsetIndex(chunk));
+					}
+					writer.endBlock();
+				}
+			}
+		}
+		writer.end(first.getKeyValueMetaData());
+		var footer = writer.getFooter();
+		DataFile concatenated = DataFiles.builder(spec)
+				.withPath(path)
+				.withFormat(FileFormat.PARQUET)
+				.withPartition(files.getFirst().file().partition())
+				.withFileSizeInBytes(writer.getPos())
+				.withMetrics(ParquetUtil.footerMetrics(footer, java.util.stream.Stream.empty(), MetricsConfig.forTable(table)))
+				.withSplitOffsets(ParquetUtil.getSplitOffsets(footer))
+				.withSortOrder(table.sortOrder())
+				.build();
+		cleanup(files.stream().map(file -> file.file().location()).toList());
+		return concatenated;
+	}
+
+	/**
+	 * Opens a data file with the buffered streams of the Hadoop file system. The page indexes
+	 * of a concatenation are parsed from the stream byte by byte, which is slow with an
+	 * unbuffered local file.
+	 */
+	private org.apache.parquet.io.InputFile bufferedInputFile(DataFile file) throws IOException {
+		return org.apache.parquet.hadoop.util.HadoopInputFile.fromPath(new org.apache.hadoop.fs.Path(file.location()), hadoopConf);
+	}
+
+	/**
 	 * Writes the sorted rows of one partition to data files of at most the target size.
 	 */
 	private final class SortedFileWriter {
 		private final PartitionSpec spec;
 		private final PartitionKey partition;
 		private final long targetSize;
-		private final List<DataFile> files;
+		private final List<SortedFile> files;
 		private final List<String> paths;
 		private DataWriter<org.apache.iceberg.data.Record> writer;
 		private long item, context, property;
+		// the first and the last record of the current file
+		private KvinRecord firstRecord, lastRecord;
 		// the rows of the current file, and the number of rows after which its length is checked
 		private long rows, nextLengthCheck;
 
-		SortedFileWriter(PartitionSpec spec, PartitionKey partition, long targetSize, List<DataFile> files,
+		SortedFileWriter(PartitionSpec spec, PartitionKey partition, long targetSize, List<SortedFile> files,
 				List<String> paths) {
 			this.spec = spec;
 			this.partition = partition;
@@ -596,7 +718,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 			this.paths = paths;
 		}
 
-		void write(GenericRecord row) throws IOException {
+		void write(GenericRecord row, KvinRecord record) throws IOException {
 			if (writer != null && rows >= nextLengthCheck) {
 				checkLength();
 			}
@@ -606,9 +728,11 @@ public class IcebergRecordStore implements KvinRecordStore {
 				writer = newWriter(table, spec, partition, targetSize, paths);
 				rows = 0;
 				nextLengthCheck = 1;
+				firstRecord = record;
 			}
 			row.set(5, first);
 			writer.write(row);
+			lastRecord = record;
 			rows++;
 			item = nextItem;
 			context = nextContext;
@@ -640,7 +764,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 				DataWriter<org.apache.iceberg.data.Record> current = writer;
 				writer = null;
 				current.close();
-				files.add(current.toDataFile());
+				files.add(new SortedFile(current.toDataFile(), firstRecord, lastRecord));
 			}
 		}
 
