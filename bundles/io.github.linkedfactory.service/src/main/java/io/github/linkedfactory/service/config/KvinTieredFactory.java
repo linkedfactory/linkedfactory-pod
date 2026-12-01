@@ -21,13 +21,9 @@ public abstract class KvinTieredFactory extends KvinLevelDbFactory {
 	public Kvin create() {
 		try {
 			File path = getStorePathOr("linkedfactory-tiered");
-			ILiteral archiveInterval = getArchiveInterval();
 			log.info("Using path: {} for archiving", path);
 
-			Duration archiveIntervalDuration = ConfigLiterals.duration(archiveInterval);
-			if (archiveIntervalDuration == null) {
-				log.error("invalid archive interval : {}", archiveInterval);
-			}
+			Duration archiveIntervalDuration = archiveInterval();
 			HotStore.Factory hotStoreFactory = hotStoreFactory();
 			long maxHotStoreSize = maxHotStoreSize();
 			return new KvinTiered(path, archiveIntervalDuration, archiveOptions(path), hotStoreFactory,
@@ -35,6 +31,20 @@ public abstract class KvinTieredFactory extends KvinLevelDbFactory {
 		} catch (IOException e) {
 			throw new RuntimeException(e);
 		}
+	}
+
+	/**
+	 * Returns the configured archive interval, or null if none is configured. An invalid
+	 * interval is logged and also returns null, so that values are only archived when the hot
+	 * store reaches its maximum size.
+	 */
+	Duration archiveInterval() {
+		ILiteral archiveInterval = getArchiveInterval();
+		Duration duration = ConfigLiterals.duration(archiveInterval);
+		if (archiveInterval != null && duration == null) {
+			log.error("Invalid archive interval: {}", archiveInterval.getLabel());
+		}
+		return duration;
 	}
 
 	/**

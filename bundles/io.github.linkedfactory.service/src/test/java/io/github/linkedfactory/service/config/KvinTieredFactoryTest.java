@@ -27,7 +27,8 @@ public class KvinTieredFactoryTest {
 	@Rule
 	public TemporaryFolder temporary = new TemporaryFolder();
 
-	// the hot store settings of the factories that the test creates
+	// the settings of the factories that the test creates
+	private String archiveInterval;
 	private String hotStore;
 	private String maxHotStoreSize;
 	private String hotStoreSyncWrites;
@@ -46,7 +47,7 @@ public class KvinTieredFactoryTest {
 
 			@Override
 			public ILiteral getArchiveInterval() {
-				return null;
+				return archiveInterval == null ? null : new Literal(archiveInterval);
 			}
 
 			@Override
@@ -146,6 +147,36 @@ public class KvinTieredFactoryTest {
 				.archiveOptions(temporary.getRoot());
 		assertEquals("s3a://bucket/archive", options.location());
 		assertEquals(Map.of("fs.s3a.endpoint", "https://s3.example.org"), options.hadoopProperties());
+	}
+
+	/**
+	 * Returns the archive interval of a factory, or zero without one, and the errors that it logs.
+	 */
+	private Map.Entry<Duration, String> archiveIntervalAndErrors() {
+		java.io.PrintStream err = System.err;
+		var output = new java.io.ByteArrayOutputStream();
+		System.setErr(new java.io.PrintStream(output, true));
+		try {
+			Duration interval = factory(null, null, null).archiveInterval();
+			return Map.entry(interval == null ? Duration.ZERO : interval, output.toString());
+		} finally {
+			System.setErr(err);
+		}
+	}
+
+	@Test
+	public void logsOnlyAnInvalidArchiveInterval() {
+		// without an interval, values are only archived by size, which is no error
+		archiveInterval = null;
+		assertEquals(Map.entry(Duration.ZERO, ""), archiveIntervalAndErrors());
+
+		archiveInterval = "P7D";
+		assertEquals(Map.entry(Duration.ofDays(7), ""), archiveIntervalAndErrors());
+
+		archiveInterval = "7 days";
+		var invalid = archiveIntervalAndErrors();
+		assertEquals(Duration.ZERO, invalid.getKey());
+		assertTrue(invalid.getValue(), invalid.getValue().contains("Invalid archive interval: 7 days"));
 	}
 
 	@Test
