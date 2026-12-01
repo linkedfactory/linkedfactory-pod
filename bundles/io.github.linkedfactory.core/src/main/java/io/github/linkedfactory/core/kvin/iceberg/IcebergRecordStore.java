@@ -137,6 +137,10 @@ public class IcebergRecordStore implements KvinRecordStore {
 	private static final int LAST_VALUE = 12;
 
 	private static final Schema SCHEMA = new Schema(Types.NestedField.required(1, "itemId", Types.LongType.get()), Types.NestedField.required(2, "contextId", Types.LongType.get()), Types.NestedField.required(3, "propertyId", Types.LongType.get()), Types.NestedField.required(4, "time", Types.LongType.get()), Types.NestedField.required(5, "seqNr", Types.IntegerType.get()), Types.NestedField.required(6, "first", Types.BooleanType.get()), Types.NestedField.optional(7, "valueInt", Types.IntegerType.get()), Types.NestedField.optional(8, "valueLong", Types.LongType.get()), Types.NestedField.optional(9, "valueFloat", Types.FloatType.get()), Types.NestedField.optional(10, "valueDouble", Types.DoubleType.get()), Types.NestedField.optional(11, "valueString", Types.StringType.get()), Types.NestedField.optional(12, "valueBool", Types.BooleanType.get()), Types.NestedField.optional(13, "valueObject", Types.BinaryType.get()), Types.NestedField.optional(NANOS_FIELD_ID, "nanos", Types.IntegerType.get()));
+	// a row without values, whose copies are the rows that are written
+	private static final GenericRecord ROW_TEMPLATE = GenericRecord.create(SCHEMA);
+	// the most rows that a sorted file writer writes between two checks of the file length
+	private static final long MAX_LENGTH_CHECK_INTERVAL = 1000;
 
 	private static final SortOrder SORT_ORDER = configureSortOrder(SortOrder.builderFor(SCHEMA)).build();
 
@@ -393,7 +397,8 @@ public class IcebergRecordStore implements KvinRecordStore {
 	}
 
 	private static GenericRecord toRow(KvinRecord record) throws IOException {
-		GenericRecord row = GenericRecord.create(SCHEMA);
+		// a copy reuses the field names of the template; create() looks them up in a shared cache
+		GenericRecord row = ROW_TEMPLATE.copy();
 		row.set(0, record.itemId());
 		row.set(1, record.contextId());
 		row.set(2, record.propertyId());
@@ -483,6 +488,8 @@ public class IcebergRecordStore implements KvinRecordStore {
 		private final List<String> paths;
 		private DataWriter<org.apache.iceberg.data.Record> writer;
 		private long item, context, property;
+		// the rows of the current file, and the number of rows after which its length is checked
+		private long rows, nextLengthCheck;
 
 		SortedFileWriter(PartitionSpec spec, PartitionKey partition, long targetSize, List<DataFile> files,
 				List<String> paths) {
@@ -494,19 +501,39 @@ public class IcebergRecordStore implements KvinRecordStore {
 		}
 
 		void write(GenericRecord row) throws IOException {
-			if (writer != null && writer.length() >= targetSize) {
-				finish();
+			if (writer != null && rows >= nextLengthCheck) {
+				checkLength();
 			}
 			long nextItem = (Long) row.get(0), nextContext = (Long) row.get(1), nextProperty = (Long) row.get(2);
 			boolean first = writer == null || nextItem != item || nextContext != context || nextProperty != property;
 			if (writer == null) {
 				writer = newWriter(table, spec, partition, targetSize, paths);
+				rows = 0;
+				nextLengthCheck = 1;
 			}
 			row.set(5, first);
 			writer.write(row);
+			rows++;
 			item = nextItem;
 			context = nextContext;
 			property = nextProperty;
+		}
+
+		/**
+		 * Starts a new file if the current one reached the target size. Otherwise, the length
+		 * is checked again after half of the rows that are estimated to be missing up to the
+		 * target size: the length adds up the buffered sizes of all columns, which costs more
+		 * than writing a row.
+		 */
+		private void checkLength() throws IOException {
+			long length = writer.length();
+			if (length >= targetSize) {
+				finish();
+			} else {
+				long bytesPerRow = Math.max(1, length / rows);
+				long missingRows = (targetSize - length) / bytesPerRow;
+				nextLengthCheck = rows + Math.max(1, Math.min(MAX_LENGTH_CHECK_INTERVAL, missingRows / 2));
+			}
 		}
 
 		/**
@@ -1463,7 +1490,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 	}
 
 	private static GenericRecord toGenericRecord(KvinRow row) throws IOException {
-		GenericRecord record = GenericRecord.create(SCHEMA);
+		GenericRecord record = ROW_TEMPLATE.copy();
 
 		record.set(0, row.itemId());
 		record.set(1, row.contextId());
