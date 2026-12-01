@@ -135,8 +135,9 @@ public class IcebergRecordStore implements KvinRecordStore {
 	private static final int NANOS_FIELD_ID = 14;
 	// the position of the nanoseconds in the rows of the schema
 	private static final int NANOS = 13;
-	// the position of the last value column in the rows of the schema
-	private static final int LAST_VALUE = 12;
+	// the positions of the first and the last value column in the rows of the schema; a row
+	// sets at most one of them
+	private static final int FIRST_VALUE = 6, LAST_VALUE = 12;
 
 	private static final Schema SCHEMA = new Schema(Types.NestedField.required(1, "itemId", Types.LongType.get()), Types.NestedField.required(2, "contextId", Types.LongType.get()), Types.NestedField.required(3, "propertyId", Types.LongType.get()), Types.NestedField.required(4, "time", Types.LongType.get()), Types.NestedField.required(5, "seqNr", Types.IntegerType.get()), Types.NestedField.required(6, "first", Types.BooleanType.get()), Types.NestedField.optional(7, "valueInt", Types.IntegerType.get()), Types.NestedField.optional(8, "valueLong", Types.LongType.get()), Types.NestedField.optional(9, "valueFloat", Types.FloatType.get()), Types.NestedField.optional(10, "valueDouble", Types.DoubleType.get()), Types.NestedField.optional(11, "valueString", Types.StringType.get()), Types.NestedField.optional(12, "valueBool", Types.BooleanType.get()), Types.NestedField.optional(13, "valueObject", Types.BinaryType.get()), Types.NestedField.optional(NANOS_FIELD_ID, "nanos", Types.IntegerType.get()));
 	// a row without values, whose copies are the rows that are written
@@ -401,6 +402,19 @@ public class IcebergRecordStore implements KvinRecordStore {
 	private static GenericRecord toRow(KvinRecord record) throws IOException {
 		// a copy reuses the field names of the template; create() looks them up in a shared cache
 		GenericRecord row = ROW_TEMPLATE.copy();
+		fill(row, record);
+		return row;
+	}
+
+	/**
+	 * Sets all fields of the row to those of the record, so that one row can be reused for
+	 * the records that a writer writes one after another: Parquet copies the values of a row
+	 * when it writes it.
+	 */
+	private static void fill(GenericRecord row, KvinRecord record) throws IOException {
+		for (int field = FIRST_VALUE; field <= LAST_VALUE; field++) {
+			row.set(field, null);
+		}
 		row.set(0, record.itemId());
 		row.set(1, record.contextId());
 		row.set(2, record.propertyId());
@@ -409,7 +423,6 @@ public class IcebergRecordStore implements KvinRecordStore {
 		row.set(5, false);
 		row.set(NANOS, record.nanos() == 0 ? null : record.nanos());
 		setValue(row, record.value());
-		return row;
 	}
 
 	/**
@@ -526,12 +539,14 @@ public class IcebergRecordStore implements KvinRecordStore {
 		Map<PartitionKey, SortedFileWriter> writers = new HashMap<>();
 		try {
 			KvinRecord previous = null;
+			// one row for all records, as each is written before the next one
+			GenericRecord row = ROW_TEMPLATE.copy();
 			for (KvinRecord record : records) {
 				if (previous != null && previous.compareTo(record) > 0) {
 					throw new IllegalArgumentException("Records are not sorted: " + record + " follows " + previous);
 				}
 				previous = record;
-				GenericRecord row = toRow(record);
+				fill(row, record);
 				key.partition(row);
 				SortedFileWriter writer = writers.get(key);
 				if (writer == null) {
@@ -1583,7 +1598,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 	private static KvinRow toKvinRow(org.apache.iceberg.data.Record record) {
 		Object value = null;
 
-		for (int i = 6; i <= LAST_VALUE; i++) {
+		for (int i = FIRST_VALUE; i <= LAST_VALUE; i++) {
 			value = record.get(i);
 
 			if (value != null) {
