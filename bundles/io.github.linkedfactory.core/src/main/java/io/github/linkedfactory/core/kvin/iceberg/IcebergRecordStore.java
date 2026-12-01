@@ -1,5 +1,6 @@
 package io.github.linkedfactory.core.kvin.iceberg;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import io.github.linkedfactory.core.kvin.records.KvinRecordStore;
 import io.github.linkedfactory.core.kvin.records.KvinRecord;
 import io.github.linkedfactory.core.kvin.KvinTuple;
@@ -78,6 +79,7 @@ import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -422,18 +424,106 @@ public class IcebergRecordStore implements KvinRecordStore {
 	 *
 	 * @throws IllegalArgumentException if the records are not sorted; nothing is committed then
 	 */
-	public synchronized void appendSorted(Iterable<KvinRecord> records) {
+	public void appendSorted(Iterable<KvinRecord> records) {
+		appendSorted(List.of(records));
+	}
+
+	/**
+	 * Appends several parts of sorted records like {@link #appendSorted(Iterable)}, each part
+	 * in its own thread and to its own data files. All files are committed in one append. Each
+	 * part must be sorted; the parts need not be sorted relative to each other, but their
+	 * files overlap less if each part has other series.
+	 *
+	 * @throws IllegalArgumentException if the records of a part are not sorted; nothing is
+	 *                                  committed then
+	 */
+	public synchronized void appendSorted(List<? extends Iterable<KvinRecord>> parts) {
 		table.refresh();
 		PartitionSpec spec = table.spec();
 		validatePartitionSpec(spec);
 		long targetSize = PropertyUtil.propertyAsLong(table.properties(), TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
 				DEFAULT_COMPACTION_TARGET_SIZE);
+		List<DataFile> files = Collections.synchronizedList(new ArrayList<>());
+		List<String> paths = Collections.synchronizedList(new ArrayList<>());
+		boolean committed = false;
+		try {
+			if (parts.size() == 1) {
+				writeSorted(parts.getFirst(), spec, targetSize, files, paths);
+			} else {
+				writeSortedParts(parts, spec, targetSize, files, paths);
+			}
+			if (!files.isEmpty()) {
+				commitAppend(files);
+				committed = true;
+				scheduleCompaction();
+			}
+		} catch (CommitStateUnknownException e) {
+			// A possibly committed file must never be removed.
+			throw e;
+		} catch (IOException | RuntimeException e) {
+			if (!committed) {
+				cleanup(paths);
+			}
+			if (e instanceof IOException io) {
+				throw new UncheckedIOException("Unable to write Iceberg data", io);
+			}
+			throw (RuntimeException) e;
+		}
+	}
+
+	/**
+	 * Writes the parts in threads of their own, and waits for all of them, also after a failure.
+	 */
+	private void writeSortedParts(List<? extends Iterable<KvinRecord>> parts, PartitionSpec spec, long targetSize,
+			List<DataFile> files, List<String> paths) throws IOException {
+		ExecutorService writers = Executors.newFixedThreadPool(parts.size(), task -> {
+			Thread thread = new Thread(task, "kvin-iceberg-sorted-writer");
+			thread.setDaemon(true);
+			return thread;
+		});
+		try {
+			List<Future<Void>> futures = new ArrayList<>();
+			for (Iterable<KvinRecord> part : parts) {
+				futures.add(writers.submit(() -> {
+					writeSorted(part, spec, targetSize, files, paths);
+					return null;
+				}));
+			}
+			Throwable failure = null;
+			for (Future<Void> future : futures) {
+				try {
+					Uninterruptibles.getUninterruptibly(future);
+				} catch (ExecutionException e) {
+					if (failure == null) {
+						failure = e.getCause();
+					} else {
+						failure.addSuppressed(e.getCause());
+					}
+				}
+			}
+			if (failure instanceof IOException io) {
+				throw io;
+			} else if (failure instanceof RuntimeException runtime) {
+				throw runtime;
+			} else if (failure instanceof Error error) {
+				throw error;
+			} else if (failure != null) {
+				throw new IOException(failure);
+			}
+		} finally {
+			writers.shutdown();
+		}
+	}
+
+	/**
+	 * Writes sorted records to new data files, one at a time per partition, and adds the
+	 * closed files to <code>files</code>. Closes the open files after a failure.
+	 */
+	private void writeSorted(Iterable<KvinRecord> records, PartitionSpec spec, long targetSize, List<DataFile> files,
+			List<String> paths) throws IOException {
 		PartitionKey key = new PartitionKey(spec, SCHEMA);
 		// the rows of different partitions interleave, so each partition has an open file
 		Map<PartitionKey, SortedFileWriter> writers = new HashMap<>();
-		List<DataFile> files = new ArrayList<>();
-		List<String> paths = new ArrayList<>();
-		boolean committed = false;
 		try {
 			KvinRecord previous = null;
 			for (KvinRecord record : records) {
@@ -454,26 +544,11 @@ public class IcebergRecordStore implements KvinRecordStore {
 			for (SortedFileWriter writer : writers.values()) {
 				writer.finish();
 			}
-			writers.clear();
-			if (!files.isEmpty()) {
-				commitAppend(files);
-				committed = true;
-				scheduleCompaction();
-			}
-		} catch (CommitStateUnknownException e) {
-			// A possibly committed file must never be removed.
-			throw e;
 		} catch (IOException | RuntimeException e) {
 			for (SortedFileWriter writer : writers.values()) {
 				writer.abort(e);
 			}
-			if (!committed) {
-				cleanup(paths);
-			}
-			if (e instanceof IOException io) {
-				throw new UncheckedIOException("Unable to write Iceberg data", io);
-			}
-			throw (RuntimeException) e;
+			throw e;
 		}
 	}
 

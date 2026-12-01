@@ -56,6 +56,17 @@ public class KvinTieredMemTableTest {
 	}
 
 	@Test
+	public void archivesLargerHotStoresInMoreThreads() {
+		long part = KvinTiered.ARCHIVE_PART_BYTES;
+		assertEquals("a hot store of unknown size", 1, KvinTiered.archiveParts(-1));
+		assertEquals(1, KvinTiered.archiveParts(0));
+		assertEquals(1, KvinTiered.archiveParts(2 * part - 1));
+		assertEquals(Math.min(2, KvinTiered.ARCHIVE_THREADS), KvinTiered.archiveParts(2 * part));
+		assertEquals(KvinTiered.ARCHIVE_THREADS, KvinTiered.archiveParts(100 * part));
+		assertTrue(KvinTiered.ARCHIVE_THREADS >= 1 && KvinTiered.ARCHIVE_THREADS <= 4);
+	}
+
+	@Test
 	public void usesMemTableHotStores() {
 		assertTrue(store.hotStore instanceof KvinMemTable);
 	}
