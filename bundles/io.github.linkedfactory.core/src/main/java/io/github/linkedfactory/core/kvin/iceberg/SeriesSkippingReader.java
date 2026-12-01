@@ -159,17 +159,32 @@ final class SeriesSkippingReader implements CloseableIterable<KvinRow>, Closeabl
 		this(schema, task, filter, caches, false, sorted);
 	}
 
+	/**
+	 * Reads all row groups of a data file, for example for a compaction.
+	 *
+	 * @param caches the caches of the reader, which it uses but does not close
+	 */
+	SeriesSkippingReader(Schema schema, org.apache.iceberg.DataFile file, Expression filter, ReadCaches caches)
+			throws IOException {
+		this(schema, file.location(), 0, file.fileSizeInBytes(), filter, caches, false, false);
+	}
+
 	private SeriesSkippingReader(Schema schema, FileScanTask task, Expression filter, ReadCaches caches,
 			boolean ownsCaches, boolean sorted) throws IOException {
+		this(schema, task.file().location(), task.start(), task.length(), filter, caches, ownsCaches, sorted);
+	}
+
+	private SeriesSkippingReader(Schema schema, String location, long start, long length, Expression filter,
+			ReadCaches caches, boolean ownsCaches, boolean sorted) throws IOException {
 		this.schema = schema;
 		this.filter = filter;
 		this.keyFilter = KeyFilter.of(schema, filter);
 		this.groupFilter = new ParquetMetricsRowGroupFilter(schema, filter);
 		this.caches = caches;
 		this.ownsCaches = ownsCaches;
-		this.rangeStart = task.start();
-		this.rangeEnd = task.start() + task.length();
-		this.location = task.file().location();
+		this.rangeStart = start;
+		this.rangeEnd = start + length;
+		this.location = location;
 		// Dictionary and bloom filters would read extra data on every open.
 		this.options = caches.inputFiles.readOptions(location).useDictionaryFilter(false).useBloomFilter(false).build();
 		ParquetMetadata cached = caches.footers.getIfPresent(location);

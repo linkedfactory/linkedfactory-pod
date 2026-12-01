@@ -31,14 +31,26 @@ final class ParquetInputFiles {
 	// applies to ParquetReadOptions.builder() without a configuration, which creates one.
 	private final Configuration conf;
 	private final ParquetConfiguration parquetConf;
+	// whether local files are read directly, or with the buffered streams of the Hadoop file system
+	private final boolean direct;
 
 	ParquetInputFiles(Configuration conf) {
+		this(conf, true);
+	}
+
+	/**
+	 * @param direct whether local files are read directly; otherwise all files are read with
+	 *               the buffered streams of the Hadoop file system, which suits readers that read
+	 *               each file once, as Parquet parses footers and page indexes byte by byte
+	 */
+	ParquetInputFiles(Configuration conf, boolean direct) {
 		this.conf = conf;
 		this.parquetConf = new HadoopParquetConfiguration(conf);
+		this.direct = direct;
 	}
 
 	InputFile inputFile(String location) throws IOException {
-		Path local = ArchiveLocation.localPath(location);
+		Path local = direct ? ArchiveLocation.localPath(location) : null;
 		if (local != null) {
 			return new LocalInputFile(local);
 		}
@@ -46,7 +58,7 @@ final class ParquetInputFiles {
 	}
 
 	ParquetReadOptions.Builder readOptions(String location) {
-		if (ArchiveLocation.localPath(location) != null) {
+		if (direct && ArchiveLocation.localPath(location) != null) {
 			return ParquetReadOptions.builder(parquetConf).withUseHadoopVectoredIo(false);
 		}
 		return HadoopReadOptions.builder(conf, new org.apache.hadoop.fs.Path(location));
