@@ -427,6 +427,31 @@ public class IcebergPartitioningTest {
 	}
 
 	@Test
+	public void appendSortedKeepsNoValueOfThePreviousRecord() throws Exception {
+		// each value has another type than the one before, and nanoseconds alternate
+		List<Object> values = List.of(1, "text", 2L, true, 3.5f,
+				net.enilink.komma.core.URIs.createURI("http://example.org/value"), 4.5, 5, "other");
+		List<KvinRecord> input = new ArrayList<>();
+		for (int i = 0; i < values.size(); i++) {
+			input.add(new KvinRecord(0, 1, 2, values.size() - i, i % 2 == 0 ? 0 : 500, 0, values.get(i)));
+		}
+		try (var store = new IcebergRecordStore(root().toString())) {
+			store.appendSorted(input);
+			List<KvinRecord> stored;
+			try (var rows = store.fetch(1, 2L, 0L, 0)) {
+				stored = rows.toList();
+			}
+			assertEquals(values.size(), stored.size());
+			for (int i = 0; i < values.size(); i++) {
+				KvinRecord expected = input.get(i), actual = stored.get(i);
+				assertEquals(expected.time(), actual.time());
+				assertEquals(expected.nanos(), actual.nanos());
+				assertEquals(expected.value(), actual.value());
+			}
+		}
+	}
+
+	@Test
 	public void appendSortedWritesOneSortedFilePerPartition() throws Exception {
 		Function<Schema, PartitionSpec> partitioning = schema -> PartitionSpec.builderFor(schema)
 				.bucket("itemId", 4).truncate("time", 10).build();
