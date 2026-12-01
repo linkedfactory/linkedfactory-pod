@@ -1,6 +1,7 @@
 package io.github.linkedfactory.core.kvin.iceberg;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.Schema;
@@ -97,10 +98,12 @@ public final class KvinIcebergOptions {
 
 	/**
 	 * Creates a Hadoop configuration with the default resources and the Hadoop properties.
-	 * Creating one parses the default resources, so stores create it once.
+	 * Creating one parses the default resources, so stores create it once. Local files use
+	 * {@link NioLocalFileSystem}, unless the Hadoop properties set {@code fs.file.impl}.
 	 */
 	Configuration newHadoopConfiguration() {
 		Configuration conf = new Configuration();
+		conf.setClass("fs.file.impl", NioLocalFileSystem.class, FileSystem.class);
 		hadoopProperties.forEach(conf::set);
 		return conf;
 	}

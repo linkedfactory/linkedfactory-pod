@@ -314,6 +314,8 @@ Hadoop shares one file system instance per scheme and bucket within the JVM, so 
 The property `fs.<scheme>.impl.disable.cache=true` gives each store its own instance.
 Fetches read pages of local data files directly, without the Hadoop file system.
 They read pages of remote data files through the Hadoop file system; the uncached pages of the key columns of a row group are requested in parallel with vectored I/O.
+Local files are written with `io.github.linkedfactory.core.kvin.iceberg.NioLocalFileSystem`, which sets the file permissions in Java; Hadoop's own local file system starts a `chmod` process for every file it creates.
+The Hadoop property `fs.file.impl` selects another implementation, for example `org.apache.hadoop.fs.LocalFileSystem`.
 
 [source,java]
 ----
