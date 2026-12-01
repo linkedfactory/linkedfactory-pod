@@ -246,7 +246,8 @@ public class IcebergIdStoreTest {
 		store.awaitCompaction();
 
 		var table = table("items");
-		assertEquals("true", table.properties().get(org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED));
+		// the store deletes the old metadata files itself, without the threads of Iceberg
+		assertEquals("false", table.properties().get(org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED));
 		long metadataFiles;
 		try (var paths = Files.list(directory.resolve("iceberg-ids/items/metadata"))) {
 			metadataFiles = paths.filter(path -> path.toString().endsWith(".metadata.json")).count();
@@ -264,9 +265,27 @@ public class IcebergIdStoreTest {
 
 		store = new IcebergIdStore(directory.toString());
 		table.refresh();
-		assertEquals("true", table.properties().get(org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED));
+		assertEquals("false", table.properties().get(org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED));
 		// a property that is set keeps its value
 		assertEquals("3", table.properties().get(org.apache.iceberg.TableProperties.METADATA_PREVIOUS_VERSIONS_MAX));
+
+		// the store keeps the current and three earlier versions
+		flushOneItemEach("versions", 10);
+		store.awaitCompaction();
+		try (var paths = Files.list(directory.resolve("iceberg-ids/items/metadata"))) {
+			assertEquals(4, paths.filter(path -> path.toString().endsWith(".metadata.json")).count());
+		}
+	}
+
+	@Test
+	public void turnsOffTheDeletionOfOldMetadataFilesByIceberg() throws Exception {
+		store.close();
+		var table = table("items");
+		table.updateProperties().set(org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true").commit();
+
+		store = new IcebergIdStore(directory.toString());
+		table.refresh();
+		assertEquals("false", table.properties().get(org.apache.iceberg.TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED));
 	}
 
 	private IcebergIdStore openWithMirror() {

@@ -12,12 +12,15 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
@@ -123,11 +126,10 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 	static final long ID_ROW_GROUP_SIZE = 1024 * 1024;
 	/*
 	 * Each commit writes a new metadata file with all snapshots, so that the metadata files
-	 * would grow quadratically with the number of flushes. A table property that is set
-	 * keeps its value.
+	 * would grow quadratically with the number of flushes. Only the latest versions are kept,
+	 * see deleteRemovedMetadataFiles. A table property that is set keeps its value.
 	 */
 	static final Map<String, String> METADATA_PROPERTIES = Map.of(
-			TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "true",
 			TableProperties.METADATA_PREVIOUS_VERSIONS_MAX, "10");
 	/*
 	 * The false positive rate of the Bloom filters for one URI. A lookup checks the URIs of a
@@ -229,15 +231,19 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 						}
 						Map<String, String> missing = new HashMap<>(METADATA_PROPERTIES);
 						missing.keySet().removeAll(table.properties().keySet());
+						if (!"false".equals(table.properties().get(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED))) {
+							// the store deletes old metadata files itself, see deleteRemovedMetadataFiles
+							missing.put(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "false");
+						}
 						if (!missing.isEmpty()) {
-							// tables of earlier versions kept every metadata file
+							// tables of earlier versions kept every metadata file or let Iceberg delete them
 							var update = table.updateProperties();
 							missing.forEach(update::set);
-							update.commit();
+							commitAndDeleteOldMetadata(table, update::commit);
 						}
 						if (!table.sortOrder().sameOrder(ID_SORT_ORDER)) {
 							// new appends and merges are sorted by ID; earlier files are sorted when merged
-							table.replaceSortOrder().asc("id").commit();
+							commitAndDeleteOldMetadata(table, () -> table.replaceSortOrder().asc("id").commit());
 						}
 						enableManifestCaching(table);
 						// a separate instance, so that compaction neither shares state with nor blocks lookups
@@ -647,8 +653,10 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 			for (IdTable idTable : ids) {
 				Table table = idTable.compactionTable;
 				table.refresh();
-				expired += SnapshotExpiry.expireReplacedBefore(table, SnapshotExpiry.replacedBefore(table),
-						table.io()::deleteFile).size();
+				int[] count = {0};
+				commitAndDeleteOldMetadata(table, () -> count[0] = SnapshotExpiry.expireReplacedBefore(table,
+						SnapshotExpiry.replacedBefore(table), table.io()::deleteFile).size());
+				expired += count[0];
 			}
 			if (expired > 0) {
 				log.info("Expired {} snapshots of the Iceberg ID tables at {}", expired, root);
@@ -742,6 +750,34 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 		return (int) Math.min(size, TableProperties.PARQUET_BLOOM_FILTER_MAX_BYTES_DEFAULT);
 	}
 
+	/**
+	 * Runs a commit of the table and deletes the metadata files that it removed from the
+	 * metadata log, one after another in the calling thread. Iceberg would delete them after
+	 * the commit with {@code write.metadata.delete-after-commit.enabled}, but in a pool of
+	 * threads whose end it polls in steps of up to 10 ms, which take longer than a commit of
+	 * the small ID tables. A metadata file that cannot be deleted is kept.
+	 */
+	private static void commitAndDeleteOldMetadata(Table table, Runnable commit) {
+		TableOperations operations = ((HasTableOperations) table).operations();
+		TableMetadata base = operations.current();
+		commit.run();
+		TableMetadata current = operations.current();
+		if (base == null || current == null || base == current) {
+			return;
+		}
+		Set<String> removed = new HashSet<>();
+		base.previousFiles().forEach(entry -> removed.add(entry.file()));
+		current.previousFiles().forEach(entry -> removed.remove(entry.file()));
+		removed.remove(current.metadataFileLocation());
+		for (String file : removed) {
+			try {
+				table.io().deleteFile(file);
+			} catch (RuntimeException e) {
+				log.debug("Unable to delete the old metadata file {}", file, e);
+			}
+		}
+	}
+
 	private static long snapshotId(Table table) {
 		Snapshot snapshot = table.currentSnapshot();
 		return snapshot == null ? NO_SNAPSHOT : snapshot.snapshotId();
@@ -749,6 +785,7 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 
 	private static Map<String, String> tableProperties() {
 		Map<String, String> properties = new HashMap<>(METADATA_PROPERTIES);
+		properties.put(TableProperties.METADATA_DELETE_AFTER_COMMIT_ENABLED, "false");
 		properties.putAll(Map.of(TableProperties.DEFAULT_FILE_FORMAT, FileFormat.PARQUET.name(), TableProperties.FORMAT_VERSION, "2", TableProperties.PARQUET_COMPRESSION, "zstd"));
 		return properties;
 	}
@@ -1277,8 +1314,9 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 				 */
 				synchronized (coordinator.commits) {
 					table.refresh();
-					table.newRewrite().scanManifestsWith(IN_CALLER).validateFromSnapshot(snapshot.snapshotId())
-							.rewriteFiles(new LinkedHashSet<>(inputs), Set.of(merged)).commit();
+					commitAndDeleteOldMetadata(table, () -> table.newRewrite().scanManifestsWith(IN_CALLER)
+							.writeManifestsWith(IN_CALLER, 1).validateFromSnapshot(snapshot.snapshotId())
+							.rewriteFiles(new LinkedHashSet<>(inputs), Set.of(merged)).commit());
 				}
 				log.debug("Merged {} files of the Iceberg ID table {}", inputs.size(), name);
 				return true;
@@ -1372,7 +1410,8 @@ public class IcebergIdStore implements IdStore, AutoCloseable {
 				try {
 					synchronized (coordinator.commits) {
 						appendTable.refresh();
-						appendTable.newAppend().scanManifestsWith(IN_CALLER).appendFile(file).commit();
+						commitAndDeleteOldMetadata(appendTable, () -> appendTable.newAppend().scanManifestsWith(IN_CALLER)
+								.writeManifestsWith(IN_CALLER, 1).appendFile(file).commit());
 						return appendTable.currentSnapshot();
 					}
 				} catch (CommitFailedException e) {
