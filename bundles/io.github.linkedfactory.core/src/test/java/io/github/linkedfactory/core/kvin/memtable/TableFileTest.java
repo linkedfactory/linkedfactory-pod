@@ -670,4 +670,25 @@ public class TableFileTest {
 			}
 		}
 	}
+
+	@Test
+	public void indexesRecordsOfASeriesAfterDeletesRemovedIt() throws IOException {
+		byte[] value = new byte[]{1};
+		try (TableFile tableFile = new TableFile(tablePath)) {
+			// each delete removes the series of the previous put from the index
+			tableFile.put(new KvinRecord(2L, 1L, 3L, 1000L, 0, value));
+			assertEquals(1, tableFile.delete(1L, 3L, 2L, Long.MAX_VALUE, 0));
+			tableFile.put(new KvinRecord(2L, 1L, 3L, 1001L, 0, value));
+			assertEquals(List.of(1001L), times(tableFile, 1L, 3L, 2L));
+
+			assertTrue(tableFile.delete(1L, 2L));
+			tableFile.put(new KvinRecord(2L, 1L, 3L, 1002L, 0, value));
+			assertEquals(List.of(1002L), times(tableFile, 1L, 3L, 2L));
+
+			assertEquals(1, tableFile.delete(2L));
+			tableFile.put(new KvinRecord(2L, 1L, 3L, 1003L, 0, value));
+			assertEquals(List.of(1003L), times(tableFile, 1L, 3L, 2L));
+			assertEquals(List.of(3L), tableFile.properties(1L, 2L).toList());
+		}
+	}
 }

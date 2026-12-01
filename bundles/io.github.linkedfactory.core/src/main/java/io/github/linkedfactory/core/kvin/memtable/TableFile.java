@@ -89,6 +89,14 @@ public class TableFile implements KvinRecordStore {
 	private boolean opened;
 	// sorted by context first, so that all items of a context form one range
 	final ConcurrentSkipListMap<ItemWithContext, List<ItemData>> items = new ConcurrentSkipListMap<>();
+	// the same entries as items, for fast lookups by writes; guarded by the lock of the file
+	private final Map<ItemWithContext, List<ItemData>> itemsByKey = new HashMap<>();
+
+	// the series of the last put, so that the next record of the same series skips the index lookup;
+	// cleared by deletes, which may remove the series from the index
+	private ItemData lastItemData;
+	private long lastItemId;
+	private long lastContextId;
 
 	boolean hasPreviousIds = false;
 	long previousItemId;
@@ -136,10 +144,11 @@ public class TableFile implements KvinRecordStore {
 		}
 	}
 
-	synchronized void put(KvinRecord record) throws IOException {
+	/**
+	 * Appends the record and returns the number of bytes written to the file afterwards.
+	 */
+	synchronized int put(KvinRecord record) throws IOException {
 		ensureOpen();
-		ItemWithContext icp = new ItemWithContext(record.itemId(), record.contextId());
-
 		int itemLength = compressedIdsLength(record.itemId(), record.contextId(), record.propertyId());
 		int keyLength = Varint.calcLengthUnsigned(record.time())
 				+ Varint.calcLengthUnsigned(record.nanos())
@@ -162,10 +171,19 @@ public class TableFile implements KvinRecordStore {
 		previousContextId = record.contextId();
 		previousPropertyId = record.propertyId();
 
-		addRange(icp, record.propertyId(), recordStart, record.time(), record.nanos(), record.seqNr());
+		ItemData itemData = lastItemData;
+		if (itemData == null || itemData.propertyId != record.propertyId() || lastItemId != record.itemId()
+				|| lastContextId != record.contextId()) {
+			itemData = itemData(new ItemWithContext(record.itemId(), record.contextId()), record.propertyId());
+			lastItemData = itemData;
+			lastItemId = record.itemId();
+			lastContextId = record.contextId();
+		}
+		itemData.add(recordStart, record.time(), record.nanos(), record.seqNr());
 		if (buffer.position() - groupStart >= MAX_GROUP_BYTES) {
 			commit();
 		}
+		return buffer.position();
 	}
 
 	/**
@@ -306,6 +324,7 @@ public class TableFile implements KvinRecordStore {
 	@Override
 	public synchronized long delete(long itemId, Long propertyId, Long contextId, long end, long begin) {
 		ensureOpen();
+		lastItemData = null;
 		long ctx = contextOrDefault(contextId);
 		Long property = propertyId == null || propertyId == -1 ? null : propertyId;
 		if (!items.containsKey(new ItemWithContext(itemId, ctx))) {
@@ -318,12 +337,13 @@ public class TableFile implements KvinRecordStore {
 	@Override
 	public synchronized boolean delete(long itemId, Long contextId) {
 		ensureOpen();
+		lastItemData = null;
 		long ctx = contextOrDefault(contextId);
 		if (!items.containsKey(new ItemWithContext(itemId, ctx))) {
 			return false;
 		}
 		writeTombstone(ITEM_TOMBSTONE, ctx, itemId, 0, 0, 0);
-		return items.remove(new ItemWithContext(itemId, ctx)) != null;
+		return removeItem(new ItemWithContext(itemId, ctx), null);
 	}
 
 	/**
@@ -332,6 +352,7 @@ public class TableFile implements KvinRecordStore {
 	@Override
 	public synchronized long delete(Long contextId) {
 		ensureOpen();
+		lastItemData = null;
 		long ctx = contextOrDefault(contextId);
 		if (contextRange(ctx).isEmpty()) {
 			return 0;
@@ -350,7 +371,7 @@ public class TableFile implements KvinRecordStore {
 		for (var entry : contextRange(contextId).entrySet()) {
 			List<ItemData> itemDataList = entry.getValue();
 			synchronized (itemDataList) {
-				if (items.remove(entry.getKey(), itemDataList)) {
+				if (removeItem(entry.getKey(), itemDataList)) {
 					for (ItemData itemData : itemDataList) {
 						deleted += size(itemData);
 					}
@@ -386,7 +407,7 @@ public class TableFile implements KvinRecordStore {
 				}
 			}
 			if (itemDataList.isEmpty()) {
-				items.remove(key, itemDataList);
+				removeItem(key, itemDataList);
 			}
 		}
 		return deleted;
@@ -404,7 +425,7 @@ public class TableFile implements KvinRecordStore {
 		void apply(TableFile file) {
 			switch (kind) {
 				case CONTEXT_TOMBSTONE -> file.removeContext(contextId);
-				case ITEM_TOMBSTONE -> file.items.remove(new ItemWithContext(itemId, contextId));
+				case ITEM_TOMBSTONE -> file.removeItem(new ItemWithContext(itemId, contextId), null);
 				default -> file.removeRange(itemId, propertyField == 0 ? null : propertyField - 1, contextId, end, begin);
 			}
 		}
@@ -963,23 +984,41 @@ public class TableFile implements KvinRecordStore {
 	}
 
 
+	/**
+	 * Removes the item from both indexes if it has the given series, or any series if
+	 * <code>itemDataList</code> is null.
+	 */
+	private boolean removeItem(ItemWithContext key, List<ItemData> itemDataList) {
+		boolean removed = itemDataList == null ? items.remove(key) != null : items.remove(key, itemDataList);
+		if (removed) {
+			itemsByKey.remove(key);
+		}
+		return removed;
+	}
+
 	void addRange(ItemWithContext icp, long propertyId, int recordStart, long time, int nanos, int seqNr) {
-		var itemDataList = items.computeIfAbsent(icp, k -> new ArrayList<>());
+		itemData(icp, propertyId).add(recordStart, time, nanos, seqNr);
+	}
+
+	/**
+	 * Returns the series of the property of the item, adding it to the index if required. Only
+	 * deletes remove series from the index, and they do not run at the same time as writes.
+	 */
+	private ItemData itemData(ItemWithContext icp, long propertyId) {
+		var itemDataList = itemsByKey.get(icp);
+		if (itemDataList == null) {
+			itemDataList = new ArrayList<>();
+			items.put(icp, itemDataList);
+			itemsByKey.put(icp, itemDataList);
+		}
 		synchronized (itemDataList) {
-			ItemData itemData;
-			if (itemDataList.isEmpty()) {
-				itemData = new ItemData(propertyId);
-				itemDataList.add(itemData);
-			} else {
-				int index = findIndex(itemDataList, propertyId);
-				if (index >= 0) {
-					itemData = itemDataList.get(index);
-				} else {
-					itemData = new ItemData(propertyId);
-					itemDataList.add(-index - 1, itemData);
-				}
+			int index = findIndex(itemDataList, propertyId);
+			if (index >= 0) {
+				return itemDataList.get(index);
 			}
-			itemData.add(recordStart, time, nanos, seqNr);
+			ItemData itemData = new ItemData(propertyId);
+			itemDataList.add(-index - 1, itemData);
+			return itemData;
 		}
 	}
 

@@ -41,6 +41,8 @@ public class TableFileSet implements KvinRecordStore {
 	// ordered from oldest to newest
 	final List<TableFile> files = new CopyOnWriteArrayList<>();
 	long nextFileNr;
+	// the number of bytes written to the newest file by puts, which decides when a new file is started
+	long currentLength;
 	// whether a file was created since the directory was last synced
 	boolean directoryChanged;
 
@@ -70,6 +72,7 @@ public class TableFileSet implements KvinRecordStore {
 			throw e;
 		}
 		nextFileNr = existing.isEmpty() ? 0 : existing.lastKey() + 1;
+		currentLength = files.isEmpty() ? 0 : files.get(files.size() - 1).length();
 	}
 
 	/**
@@ -178,7 +181,8 @@ public class TableFileSet implements KvinRecordStore {
 	 */
 	synchronized void put(KvinRecord record) throws IOException {
 		TableFile current = files.isEmpty() ? null : files.get(files.size() - 1);
-		if (current == null || current.length() >= maxFileLength) {
+		// the length of the last put, without the lock of the file; tombstones written since are counted later
+		if (current == null || currentLength >= maxFileLength) {
 			if (current != null) {
 				// a group does not span files
 				current.commit();
@@ -187,7 +191,7 @@ public class TableFileSet implements KvinRecordStore {
 			files.add(current);
 			directoryChanged = true;
 		}
-		current.put(record);
+		currentLength = current.put(record);
 	}
 
 	@Override

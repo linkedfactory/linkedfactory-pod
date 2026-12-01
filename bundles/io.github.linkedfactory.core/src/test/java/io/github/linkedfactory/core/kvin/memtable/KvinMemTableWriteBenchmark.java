@@ -20,8 +20,9 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Write throughput of {@link KvinMemTable} in values per second: puts of single values from one
- * and from four threads, and puts of {@link #BATCH_SIZE} values. The IDs of all items exist
- * before the measurement, so that creating IDs is not measured.
+ * and from four threads, puts of {@link #BATCH_SIZE} values of different items, and puts of
+ * {@link #BATCH_SIZE} values of one item. The IDs of all items exist before the measurement, so
+ * that creating IDs is not measured.
  */
 @State(Scope.Benchmark)
 @Warmup(iterations = 2, time = 3)
@@ -42,6 +43,7 @@ public class KvinMemTableWriteBenchmark {
 	URI property = URIs.createURI("http://example.org/value");
 	URI[] items = new URI[ITEMS];
 	AtomicLong nextTime = new AtomicLong();
+	int nextItem;
 
 	public static void main(String[] args) throws RunnerException {
 		Options opt = new OptionsBuilder()
@@ -93,6 +95,19 @@ public class KvinMemTableWriteBenchmark {
 		List<KvinTuple> tuples = new ArrayList<>(BATCH_SIZE);
 		for (int i = 0; i < BATCH_SIZE; i++) {
 			tuples.add(nextTuple());
+		}
+		store.put(tuples);
+	}
+
+	@Benchmark
+	@Threads(1)
+	@OperationsPerInvocation(BATCH_SIZE)
+	public void putSeriesBatch() {
+		URI item = items[nextItem++ % ITEMS];
+		List<KvinTuple> tuples = new ArrayList<>(BATCH_SIZE);
+		for (int i = 0; i < BATCH_SIZE; i++) {
+			long time = nextTime.getAndIncrement();
+			tuples.add(new KvinTuple(context, item, property, time, 0, (double) time));
 		}
 		store.put(tuples);
 	}
