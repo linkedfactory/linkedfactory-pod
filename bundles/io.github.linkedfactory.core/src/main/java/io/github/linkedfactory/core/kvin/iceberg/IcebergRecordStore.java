@@ -755,7 +755,7 @@ public class IcebergRecordStore implements KvinRecordStore {
 	 * unbuffered local file.
 	 */
 	private org.apache.parquet.io.InputFile bufferedInputFile(DataFile file) throws IOException {
-		return org.apache.parquet.hadoop.util.HadoopInputFile.fromPath(new org.apache.hadoop.fs.Path(file.location()), hadoopConf);
+		return readCaches.inputFiles.bufferedInputFile(file.location());
 	}
 
 	/**

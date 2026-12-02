@@ -319,7 +319,7 @@ Pod does not include connectors for remote file systems; the connector for the s
 In the service configuration, set `location` to the URI.
 Hadoop shares one file system instance per scheme and bucket within the JVM, so the first store that accesses a bucket determines its Hadoop settings.
 The property `fs.<scheme>.impl.disable.cache=true` gives each store its own instance.
-Fetches read pages of local data files directly, without the Hadoop file system.
+Fetches read pages of local data files directly, without the Hadoop file system; they read the page indexes of a data file, which Parquet parses byte by byte, once with the buffered streams of the Hadoop file system.
 They read pages of remote data files through the Hadoop file system; the uncached pages of the key columns of a row group are requested in parallel with vectored I/O.
 Local files are written with `io.github.linkedfactory.core.kvin.iceberg.NioLocalFileSystem`, which sets the file permissions in Java; Hadoop's own local file system starts a `chmod` process for every file it creates.
 The Hadoop property `fs.file.impl` selects another implementation, for example `org.apache.hadoop.fs.LocalFileSystem`.

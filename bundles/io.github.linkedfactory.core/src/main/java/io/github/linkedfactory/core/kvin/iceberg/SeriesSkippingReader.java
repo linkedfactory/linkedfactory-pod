@@ -516,7 +516,8 @@ final class SeriesSkippingReader implements CloseableIterable<KvinRow>, Closeabl
 	 */
 	private ColumnIndexStore readColumnIndexes(BlockMetaData block) throws IOException {
 		if (indexReader == null) {
-			InputFile inputFile = caches.inputFiles.inputFile(location);
+			// the indexes are parsed byte by byte, so they are read with a buffered stream
+			InputFile inputFile = caches.inputFiles.bufferedInputFile(location);
 			indexReader = ParquetFileReader.open(inputFile, footer, options, inputFile.newStream());
 		}
 		Map<ColumnPath, ColumnIndex> columnIndexes = new HashMap<>();
