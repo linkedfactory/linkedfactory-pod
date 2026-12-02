@@ -5,6 +5,8 @@ package io.github.linkedfactory.core.kvin.records;
  * then by descending time, nanoseconds, and sequence number.
  *
  * @param nanos the nanoseconds within the millisecond {@code time}
+ * @param value the value; a {@code byte[]} or {@link java.nio.ByteBuffer} is a value in KVIN's
+ *              binary encoding, see {@link Records#encodeRecord(Object)}, not a value of its own
  */
 public record KvinRecord(long contextId, long itemId, long propertyId, long time, int nanos, int seqNr, Object value) implements Comparable<KvinRecord> {
 	public KvinRecord() {

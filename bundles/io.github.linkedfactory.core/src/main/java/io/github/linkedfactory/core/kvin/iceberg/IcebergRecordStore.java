@@ -102,6 +102,18 @@ import java.util.function.Predicate;
  * therefore deleted tuples are immediately absent from subsequently planned
  * fetch scans.</p>
  *
+ * <p>Values of type {@link Integer}, {@link Long}, {@link Float}, {@link Double},
+ * {@link String} and {@link Boolean} are stored in the column of their type. Records, arrays,
+ * URIs, {@link Short}, {@link java.math.BigInteger} and {@link java.math.BigDecimal} values
+ * are stored in the column {@code valueObject} in KVIN's binary encoding, see
+ * {@link Records#encodeRecord(Object)}. A {@code byte[]} or {@link ByteBuffer} value is a value
+ * that is already in this encoding, for example the value of a row of another data file or of
+ * a {@link io.github.linkedfactory.core.kvin.memtable.KvinMemTable}, and is stored unchanged.
+ * Other bytes are not a KVIN value: they are stored, but fetches cannot decode them. Fetches
+ * return the values of {@code valueObject} decoded, see {@link Records#decodeRecord(ByteBuffer)},
+ * so that {@code BigInteger} and {@code BigDecimal} values are returned as {@code Long} and
+ * {@code Double}, as the encoding stores them.</p>
+ *
  * <p>After a successful append, tiered compaction runs in a background thread, one
  * compaction at a time per store. A file's tier is {@code floor(log_F(recordCount))},
  * where F is {@code kvin.compaction.min-files} (default 8, minimum 2). When a partition
@@ -1234,6 +1246,11 @@ public class IcebergRecordStore implements KvinRecordStore {
 		return new DataWriter<>(appender, FileFormat.PARQUET, path, spec, partition, null, table.sortOrder());
 	}
 
+	/**
+	 * Sets the column of the value, see the class description.
+	 *
+	 * @throws IllegalArgumentException if the value has another type
+	 */
 	private static void setValue(GenericRecord row, Object value) throws IOException {
 		if (value instanceof Integer) {
 			row.set(6, value);

@@ -427,6 +427,19 @@ public class IcebergPartitioningTest {
 	}
 
 	@Test
+	public void storesBytesAsValuesThatAreAlreadyEncoded() throws Exception {
+		var uri = net.enilink.komma.core.URIs.createURI("http://example.org/value");
+		byte[] encoded = io.github.linkedfactory.core.kvin.records.Records.encodeRecord(uri);
+		try (var store = new IcebergRecordStore(root().toString())) {
+			store.appendSorted(List.of(new KvinRecord(0, 1, 2, 2, 0, encoded),
+					new KvinRecord(0, 1, 2, 1, 0, java.nio.ByteBuffer.wrap(encoded))));
+			try (var rows = store.fetch(1, 2L, 0L, 0)) {
+				assertEquals(List.of(uri, uri), rows.toList().stream().map(KvinRecord::value).toList());
+			}
+		}
+	}
+
+	@Test
 	public void appendSortedKeepsNoValueOfThePreviousRecord() throws Exception {
 		// each value has another type than the one before, and nanoseconds alternate
 		List<Object> values = List.of(1, "text", 2L, true, 3.5f,
