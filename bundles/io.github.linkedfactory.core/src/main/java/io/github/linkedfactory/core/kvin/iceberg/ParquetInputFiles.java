@@ -57,6 +57,15 @@ final class ParquetInputFiles {
 		return HadoopInputFile.fromPath(new org.apache.hadoop.fs.Path(location), conf);
 	}
 
+	/**
+	 * Returns the file with the buffered streams of the Hadoop file system, also for a local
+	 * file. Parquet parses page indexes from the stream byte by byte, which reads a local file
+	 * that is read directly with one system call per byte.
+	 */
+	InputFile bufferedInputFile(String location) throws IOException {
+		return HadoopInputFile.fromPath(new org.apache.hadoop.fs.Path(location), conf);
+	}
+
 	ParquetReadOptions.Builder readOptions(String location) {
 		if (direct && ArchiveLocation.localPath(location) != null) {
 			return ParquetReadOptions.builder(parquetConf).withUseHadoopVectoredIo(false);

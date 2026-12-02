@@ -70,4 +70,23 @@ public class ArchiveLocationTest {
 		assertTrue(ParquetInputFiles.DEFAULT.inputFile(remote) instanceof HadoopInputFile);
 		assertTrue(ParquetInputFiles.DEFAULT.readOptions(remote).build().useHadoopVectoredIo());
 	}
+
+	@Test
+	public void readsPageIndexesAndFilesThatAreReadOnceWithBufferedStreams() throws Exception {
+		Path file = temporary.newFile("indexes.parquet").toPath();
+		java.nio.file.Files.write(file, new byte[]{1, 2, 3, 4});
+		// page indexes are parsed byte by byte, which reads a local file directly with one system call per byte
+		var indexes = ParquetInputFiles.DEFAULT.bufferedInputFile(file.toString());
+		assertTrue(indexes instanceof HadoopInputFile);
+		try (var stream = indexes.newStream()) {
+			stream.seek(1);
+			assertEquals(2, stream.read());
+			assertEquals(3, stream.read());
+		}
+
+		// readers that read each file once, such as compactions, use buffered streams for all files
+		var once = new ParquetInputFiles(new org.apache.hadoop.conf.Configuration(), false);
+		assertTrue(once.inputFile(file.toString()) instanceof HadoopInputFile);
+		assertTrue(once.readOptions(file.toString()).build() instanceof org.apache.parquet.HadoopReadOptions);
+	}
 }
