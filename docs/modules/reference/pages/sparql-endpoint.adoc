@@ -143,9 +143,13 @@ They do not use the JSON error format of the time-series API.
 |`MALFORMED_QUERY`
 |The query cannot be parsed.
 
+|401
+|none
+|The bearer token is invalid or expired, see xref:reference:configuration.adoc#_bearer_tokens[Bearer tokens].
+
 |403
 |`FORBIDDEN`
-|The caller may not access the model.
+|The caller may not access the model, or may not change it with an update.
 
 |404
 |`MODEL_NOT_FOUND`

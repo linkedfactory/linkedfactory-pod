@@ -22,16 +22,19 @@ They are defined in the platform configuration, together with their password:
 user:reader a foaf:Agent ; auth:password "change-me" .
 ----
 
-eniLINK recognises a caller in two ways:
+eniLINK recognises a caller in three ways:
 
 * *HTTP Basic*: a client sends user name and password with each request. eniLINK checks them against the local accounts. This is the usual way for scripts and collectors.
 * *Browser login*: the login page uses the JAAS login context configured in `config.ttl` (in Pod: `LinkedFactory-POD` with eniLINK's `EnilinkLoginModule`, see `configurations/jaas.conf`). The identity is then kept in the HTTP session.
+* *Bearer token*: an application sends an OAuth 2.0 access token of an identity provider such as Microsoft Entra ID or Keycloak. eniLINK checks the token's signature and claims; the user comes from the token and does not need an account in Pod. This suits applications that already log their users in with the provider.
 
-The two ways are independent.
+The ways are independent.
 If the JAAS configuration authenticates against a directory such as LDAP, that applies to the browser login only; HTTP Basic still checks the local accounts.
+Credentials sent with a request take precedence over a session login.
 
 A caller without credentials is `enilink:user:anonymous`.
-eniLINK has no built-in OAuth or token service; if you need bearer tokens, a gateway in front of Pod has to handle them.
+An invalid or expired token is rejected with `401`; it never falls back to `anonymous`.
+eniLINK only checks tokens, it does not issue them.
 
 == Permissions: what a caller may do
 
@@ -57,7 +60,7 @@ The resource is a *model*, that is, a named graph identified by its IRI.
 |Reading the model.
 
 |`acl:Append`
-|Adding statements without changing existing ones.
+|Adding statements without changing existing ones. Not sufficient for SPARQL updates.
 
 |`acl:Write`
 |Changing the model. Does not include reading.
@@ -76,6 +79,11 @@ Permissions are additive: a new, narrower rule does not cancel a broader one tha
 A group is a `foaf:Group` in the `enilink:group:` namespace whose members are listed with `foaf:member`.
 An authorization whose `acl:agent` is a group applies to all its members.
 This is the practical way to manage access: assign permissions to a few groups such as readers, collectors, and modellers, and add users to them.
+
+A caller can also belong to groups that are not listed in the configuration: with a bearer token, each role in the token becomes a group, by default `enilink:group:<role>`.
+The membership lasts as long as the token and comes from the identity provider, so roles are managed there, for example as app roles in Entra ID.
+For access control, such a group works like any other: an authorization for `enilink:group:Partner.A.Read` applies to every caller whose token has the role `Partner.A.Read`.
+A caller gets the rights of the user and of all its groups together.
 
 eniLINK ships one group, `enilink:group:Administrators`.
 Its members may read, write, and control all models and administer all groups.
@@ -96,7 +104,7 @@ Writing ACL statements into an ordinary asset model therefore has no effect on a
 
 Model permissions are checked wherever eniLINK reads or writes RDF models:
 
-* SPARQL queries and updates on `/sparql`
+* SPARQL queries and updates on `/sparql`; an update needs `acl:Write` or `acl:Control`, since it can change any statement of the model
 * model import, export, replacement, and deletion on `/models` and `/vocab`
 * the browser views for models and resources
 
@@ -123,5 +131,6 @@ xref:how-to:secure-deployment.adoc[] lists the changes needed before Pod is reac
 == Related pages
 
 * xref:how-to:grant-access-with-groups.adoc[]
+* xref:how-to:accept-oauth-tokens.adoc[]
 * xref:how-to:secure-deployment.adoc[]
-* xref:reference:configuration.adoc[] for the login configuration and `enilink.loginrequired`
+* xref:reference:configuration.adoc[] for the login configuration, bearer tokens, and `enilink.loginrequired`

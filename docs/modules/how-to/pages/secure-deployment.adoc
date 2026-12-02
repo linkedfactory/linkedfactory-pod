@@ -43,6 +43,7 @@ If anonymous callers should read a model, grant exactly that with a separate aut
 Create accounts for people and for each collector, and grant access per group.
 Give each account only the modes it needs.
 xref:how-to:grant-access-with-groups.adoc[] shows the configuration.
+Applications that log their users in with an identity provider such as Entra ID can send its tokens instead, see xref:how-to:accept-oauth-tokens.adoc[].
 
 == Require a login in the browser
 

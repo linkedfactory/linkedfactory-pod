@@ -1,0 +1,146 @@
+= Accept OAuth tokens from an identity provider
+:description: Let applications call Pod with an OAuth 2.0 access token from Microsoft Entra ID, Keycloak, or another OpenID Connect provider, and grant access per token role.
+
+This guide lets applications call Pod with an access token of an OpenID Connect provider, such as Microsoft Entra ID or Keycloak, instead of a Pod password.
+The application sends the token in the header `Authorization: Bearer <token>`.
+Each role in the token becomes a group in Pod, and you grant these groups access to models as usual.
+The feature comes from eniLINK; xref:explanation:security-model.adoc[] explains how it fits into Pod's permissions.
+
+== Before you start
+
+* You can edit the platform configuration and a JAAS file, and restart Pod.
+** Docker image: `config.ttl` in the workspace volume. Copy `configurations/jaas.conf` of the repository next to it, so that the browser login keeps working, and add `login:jaasConfigUrl <jaas.conf>` to the configuration, see xref:reference:configuration.adoc#_login[Login].
+** Local launch from `launch/equinox`: `configurations/default.ttl` and `configurations/jaas.conf`
+* Your provider issues access tokens for Pod and puts the user's roles into a claim.
+  In Entra ID, this is an app registration for Pod with app roles that are assigned to users or groups.
+* The anonymous full access is removed, see xref:how-to:secure-deployment.adoc[].
+  As long as it exists, every caller may do everything, with or without a token.
+
+== Collect the values of your provider
+
+Take the values from a real access token for Pod, so that they match exactly.
+Decode the token's payload, the part between the two dots:
+
+[source,bash]
+----
+echo "$TOKEN" | cut -d. -f2 | tr '_-' '/+' | base64 -d 2>/dev/null; echo
+----
+
+Note these values:
+
+[cols="1,2,2",options="header"]
+|===
+|Value |Where to find it |Typical value
+
+|Issuer
+|Claim `iss`
+|Entra ID: `\https://login.microsoftonline.com/<tenant-id>/v2.0` +
+Keycloak: `\https://<host>/realms/<realm>`
+
+|Audience
+|Claim `aud`
+|Entra ID: the application ID of Pod's app registration (v2.0 tokens) +
+Keycloak: the audience set by an audience mapper
+
+|User claim
+|The claim that identifies the user and never changes
+|Entra ID: `oid` +
+Keycloak: `sub`
+
+|Roles claim
+|The claim with the roles
+|Entra ID: `roles` +
+Keycloak: `realm_access.roles`
+
+|Key set URL
+|`jwks_uri` in `<issuer>/.well-known/openid-configuration`
+|Entra ID: `\https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys`
+|===
+
+In Entra ID, do not use `sub` as user claim: it differs per application, so the same person would get a different identity in each application.
+
+== Add a login entry to the JAAS file
+
+Add an entry named `Bearer` to the JAAS file, with the values from above:
+
+[source]
+----
+Bearer {
+    org.eclipse.equinox.security.auth.module.ExtensionLoginModule required
+        extensionId="net.enilink.platform.security.oidc.OidcLoginModule"
+        jwksUrl="https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys"
+        issuer="https://login.microsoftonline.com/<tenant-id>/v2.0"
+        audience="<application ID of Pod>"
+        userClaim="oid"
+        groupsClaim="roles";
+};
+----
+
+Pod uses this entry for every request with a bearer token.
+Without it, Pod ignores bearer tokens.
+xref:reference:configuration.adoc#_bearer_tokens[Bearer tokens] lists all options, for example how to map a role to a group with another name.
+
+== Grant the roles access to models
+
+The role `Partner.A.Read` becomes the group `enilink:group:Partner.A.Read`.
+Grant it access in the platform configuration:
+
+[source,turtle]
+----
+@prefix acl: <http://www.w3.org/ns/auth/acl#> .
+@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+@prefix group: <enilink:group:> .
+
+group:Partner.A.Read a foaf:Group .
+group:Partner.A.Write a foaf:Group .
+
+<urn:pod:auth:partner-a-read> a acl:Authorization ;
+    acl:agent group:Partner.A.Read ;
+    acl:accessTo <http://linkedfactory.github.io/data/> ;
+    acl:mode acl:Read .
+
+<urn:pod:auth:partner-a-write> a acl:Authorization ;
+    acl:agent group:Partner.A.Write ;
+    acl:accessTo <http://linkedfactory.github.io/data/> ;
+    acl:mode acl:Read, acl:Write .
+----
+
+Users of the token do not need an account in Pod.
+Roles without an authorization grant nothing.
+
+== Restart Pod
+
+eniLINK reads the JAAS file and the permissions at startup.
+Restart Pod after changing them.
+
+== Check the result
+
+Query the model with a token of a user who has the role `Partner.A.Read`:
+
+[source,bash]
+----
+export POD_URL='http://localhost:8080'
+export POD_MODEL='http://linkedfactory.github.io/data/'
+
+curl "$POD_URL/sparql" \
+  --header "Authorization: Bearer $TOKEN" \
+  --header 'Accept: application/sparql-results+json' \
+  --data-urlencode "model=$POD_MODEL" \
+  --data-urlencode 'query=ASK { ?s ?p ?o }'
+----
+
+The request succeeds.
+Check the other cases as well:
+
+* A token of a user without one of the roles returns `403` with `FORBIDDEN`.
+* A SPARQL update with the token of the reader returns `403`; with the role `Partner.A.Write` it succeeds.
+* An invalid or expired token returns `401` with the header `WWW-Authenticate: Bearer error="invalid_token"`.
+  Its `error_description` names the reason, for example a wrong audience.
+
+The token permissions apply to SPARQL, the model API, and the browser views.
+The time-series API and the file service do not check them; protect those as described in xref:how-to:secure-deployment.adoc[].
+
+== Next steps
+
+* xref:reference:configuration.adoc#_bearer_tokens[Bearer tokens]: all options of the login entry
+* xref:explanation:security-model.adoc[]: how token roles and groups grant access
