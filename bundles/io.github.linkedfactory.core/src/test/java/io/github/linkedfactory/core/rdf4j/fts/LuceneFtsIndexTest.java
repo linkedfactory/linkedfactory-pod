@@ -333,6 +333,42 @@ public class LuceneFtsIndexTest {
 	}
 
 	@Test
+	public void literalValueContainingTheEntryDelimiterRoundTripsThroughAddAndRemove() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		IRI title = vf.createIRI("urn:title");
+		String withDelimiter = "left\u0001right";
+		Statement stmt = vf.createStatement(s1, title, vf.createLiteral(withDelimiter));
+		commit(Set.of(stmt), Set.of());
+
+		assertEquals("a literal containing the entry delimiter must still be searchable",
+				1, searchBackend.search(new FtsSearchRequest("left", null, 10, null, false, null)).size());
+
+		commit(Set.of(), Set.of(stmt));
+
+		assertEquals("removing the exact same literal must succeed, proving decode reconstructed "
+				+ "the delimiter byte inside the value rather than truncating or misparsing it",
+				0, searchBackend.search(new FtsSearchRequest("left", null, 10, null, false, null)).size());
+	}
+
+	@Test
+	public void literalValueWithMultipleEntryDelimitersRoundTripsThroughAddAndRemove() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		IRI title = vf.createIRI("urn:title");
+		String withDelimiters = "\u0001\u0001needle\u0001haystack\u0001";
+		Statement stmt = vf.createStatement(s1, title, vf.createLiteral(withDelimiters));
+		commit(Set.of(stmt), Set.of());
+
+		assertEquals("a literal made mostly of entry delimiters must still be searchable",
+				1, searchBackend.search(new FtsSearchRequest("needle", null, 10, null, false, null)).size());
+
+		commit(Set.of(), Set.of(stmt));
+
+		assertEquals("removing the exact same literal must succeed even with several delimiter "
+				+ "bytes inside the value",
+				0, searchBackend.search(new FtsSearchRequest("needle", null, 10, null, false, null)).size());
+	}
+
+	@Test
 	public void operationsWithinOneTransactionApplyInOriginalOrder() throws Exception {
 		IRI s1 = vf.createIRI("urn:item:1");
 		IRI s2 = vf.createIRI("urn:item:2");
