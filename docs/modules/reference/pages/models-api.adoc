@@ -91,11 +91,11 @@ A browser request that accepts `text/html` gets an ontology overview page instea
 |400
 |Invalid model selection or invalid RDF.
 
-|403
-|The caller may not access the model.
+|401
+|The request has no credentials, and the model is not readable without them. The response has the header `WWW-Authenticate: Basic realm="enilink"`. A browser is redirected to the login page instead.
 
 |404
-|The model does not exist (export, deletion).
+|The model does not exist (export, deletion), or the caller may not read it.
 
 |415
 |No reader or writer for the requested format.

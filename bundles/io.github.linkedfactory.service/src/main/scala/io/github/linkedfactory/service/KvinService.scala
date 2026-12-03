@@ -21,11 +21,12 @@ import io.github.linkedfactory.core.rdf4j.FederatedServiceComponent
 import io.github.linkedfactory.service.util.LineProtocolParser
 import net.enilink.commons.iterator.{IExtendedIterator, NiceIterator}
 import net.enilink.komma.core.{URI, URIs}
-import net.enilink.platform.lift.util.Globals
+import net.enilink.platform.core.security.SecurityUtil
+import net.enilink.platform.lift.util.{Globals, ModelAccess}
 import net.liftweb.common.Box.box2Iterable
 import net.liftweb.common.*
 import net.liftweb.http.rest.RestHelper
-import net.liftweb.http.{InMemoryResponse, JsonResponse, LiftResponse, OkResponse, OutputStreamResponse, Req, S}
+import net.liftweb.http.{DeleteRequest, GetRequest, HeadRequest, InMemoryResponse, JsonResponse, LiftResponse, OkResponse, OutputStreamResponse, PostRequest, Req, S}
 import org.json4s.*
 import org.json4s.native.JsonMethods.{compact, render as renderJson}
 import org.json4s.JsonDSL.*
@@ -53,13 +54,27 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
     def apply(msg: String): LiftResponse = createErrorResponse(400, "INVALID_PAYLOAD", msg)
   }
 
-  protected def createErrorResponse(status: Int, code: String, message: String, details: Box[String] = Empty): LiftResponse = {
+  protected def createErrorResponse(status: Int, code: String, message: String, details: Box[String] = Empty,
+                                    headers: List[(String, String)] = Nil): LiftResponse = {
     val body = details.filter(_.nonEmpty).map { d =>
       ("code" -> code) ~ ("message" -> message) ~ ("details" -> d)
     } openOr {
       ("code" -> code) ~ ("message" -> message)
     }
-    JsonResponse(body, responseHeaders, S.responseCookies, status)
+    JsonResponse(body, headers ::: responseHeaders, S.responseCookies, status)
+  }
+
+  /**
+   * Unreadable models are answered like missing ones, so that the response doesn't reveal which models exist.
+   */
+  protected def denialResponse(denial: ModelAccess.Denial, model: URI): LiftResponse = denial match {
+    case ModelAccess.Denial.Unauthorized =>
+      createErrorResponse(401, "UNAUTHORIZED", "Log in to access model " + model + ".",
+        headers = List(ModelAccess.AuthenticateChallenge))
+    case ModelAccess.Denial.NotFound =>
+      createErrorResponse(400, "INVALID_MODEL", "The 'model' parameter references a non-existing model. " +
+        "Please use a valid model URI or omit the parameter to use the default model.")
+    case other => ModelAccess.response(other, model, responseHeaders)
   }
 
   protected def createSuccessResponse(code: String = "OK", message: Box[String] = Empty, data: JObject = JObject(Nil)): LiftResponse = {
@@ -100,8 +115,13 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
   serve(path prefix {
     // check if model parameter is valid; other paths under the prefix belong to the web interface
     case req if isApiPath(req.path.partPath) && S.param("model").isDefined && Globals.contextModel.vend.isEmpty =>
-      createErrorResponse(400, "INVALID_MODEL", "The 'model' parameter references a non-existing model. " +
-        "Please use a valid model URI or omit the parameter to use the default model.")
+      denialResponse(ModelAccess.missing(req, Globals.contextModelSet.vend.toOption),
+        S.param("model").flatMap(m => tryo(URIs.createURI(m))).openOr(contextModelUri))
+    case req if isApiPath(req.path.partPath) && !isAllowed(requiredOperation(req)) =>
+      if (isAllowed(Some(KvinAccess.Operation.Read))) {
+        createErrorResponse(403, "FORBIDDEN", "You don't have permissions to change the measurements of " +
+          contextModelUri + ".")
+      } else denialResponse(ModelAccess.denial(req), contextModelUri)
     // support OPTIONS requests
     case list Options req if isApiPath(list) =>
       InMemoryResponse(Array(), responseHeaders, S.responseCookies, 200)
@@ -410,13 +430,28 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
     JObject(JField("deleted", deletedRows) :: Nil)
   }
 
+  protected def isAllowed(operation: Option[KvinAccess.Operation]): Boolean = operation.forall { operation =>
+    Globals.contextModelSet.vend match {
+      case Full(modelSet) => KvinAccess.isAllowed(modelSet, contextModelUri, SecurityUtil.getAgents(), operation)
+      case _ => true
+    }
+  }
+
+  protected def requiredOperation(req: Req): Option[KvinAccess.Operation] = req.requestType match {
+    case GetRequest | HeadRequest => Some(KvinAccess.Operation.Read)
+    case PostRequest if req.contentType.exists(_ == "application/x-www-form-urlencoded") => Some(KvinAccess.Operation.Read)
+    case PostRequest => Some(KvinAccess.Operation.Append)
+    case DeleteRequest => Some(KvinAccess.Operation.Delete)
+    case _ => None
+  }
+
+  protected def isApiPath(list: List[String]): Boolean = list.endsWith("values" :: Nil) ||
+    list.endsWith("properties" :: Nil) || list.endsWith("**" :: Nil) || list.endsWith("values" :: "size" :: Nil)
+
   /**
    * Returns <code>true</code> if the request names a context with the <code>model</code> parameter
    * but selects no items, properties, or time bounds.
    */
-  protected def isApiPath(list: List[String]): Boolean = list.endsWith("values" :: Nil) ||
-    list.endsWith("properties" :: Nil) || list.endsWith("**" :: Nil) || list.endsWith("values" :: "size" :: Nil)
-
   protected def isContextOnlyRequest: Boolean = S.param("model").isDefined &&
     List("item", "items", "property", "properties", "from", "to").forall(S.param(_).isEmpty)
 

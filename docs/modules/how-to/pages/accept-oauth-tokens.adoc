@@ -132,13 +132,13 @@ curl "$POD_URL/sparql" \
 The request succeeds.
 Check the other cases as well:
 
-* A token of a user without one of the roles returns `403` with `FORBIDDEN`.
-* A SPARQL update with the token of the reader returns `403`; with the role `Partner.A.Write` it succeeds.
+* A token of a user without one of the roles returns `404` with `MODEL_NOT_FOUND`, as if the model did not exist.
+* A SPARQL update with the token of the reader returns `403` with `FORBIDDEN`; with the role `Partner.A.Write` it succeeds.
 * An invalid or expired token returns `401` with the header `WWW-Authenticate: Bearer error="invalid_token"`.
   Its `error_description` names the reason, for example a wrong audience.
 
-The token permissions apply to SPARQL, the model API, and the browser views.
-The time-series API and the file service do not check them; protect those as described in xref:how-to:secure-deployment.adoc[].
+The token permissions apply to SPARQL, the model API, the browser views, and the time-series API.
+The file service does not check them; protect it as described in xref:how-to:secure-deployment.adoc[].
 
 == Next steps
 

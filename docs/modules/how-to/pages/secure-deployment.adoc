@@ -53,24 +53,16 @@ Start Pod with the JVM system property `enilink.loginrequired=true`.
 * Local launch: add it to the `vmProperties` in `launch/equinox/pom.xml`.
 
 Setting it as a plain environment variable has no effect.
-The property affects the browser interface only; permissions are still checked per model.
+The property affects the browser interface only.
 
-== Protect the time-series API and the file service
+== Protect the file service
 
-The time-series API and `/files` do not check model permissions.
-Put Pod behind a reverse proxy or gateway and allow these paths only for authorised clients, for example the collectors that write measurements.
-
-The time-series API shares the prefix `/kvin/` with the web interface.
-Its paths end in `/values`, `/properties`, or `/**`, and can have an item path before that suffix, for example `/kvin/machine1/values`.
-Match these suffixes in your rules; a rule for the whole prefix also blocks the web interface.
-The charts of the web interface read measurements through the time-series API, so users of the web interface need access to the reading routes.
+`/files` does not check model permissions.
+Put Pod behind a reverse proxy or gateway and allow this path only for authorised clients.
 Also limit the upload size for `/files` there.
 
-When writing gateway rules, classify requests by endpoint, not by method:
-
-* `POST /kvin/values` writes measurements when the body is LF JSON or CSV, but reads them when the body is a form (`application/x-www-form-urlencoded`).
-* `POST /sparql` runs a query or an update, depending on its parameters.
-* `DELETE /kvin/values` deletes measurements. With only the `model` parameter it deletes all measurements of that model.
+The time-series API checks the permissions of the model it reads or writes, see xref:reference:time-series-api.adoc#_permissions[Permissions].
+Collectors that only add measurements need `acl:Append` on their model.
 
 == Use HTTPS
 
@@ -93,7 +85,7 @@ Test each interface with an anonymous request, a reader, a writer, and an admini
 * requests that name a different `model`
 
 Each request must succeed or fail as intended.
-A working login alone does not show that the time-series API is protected.
+A working login alone does not show that `/files` is protected.
 
 == Next steps
 

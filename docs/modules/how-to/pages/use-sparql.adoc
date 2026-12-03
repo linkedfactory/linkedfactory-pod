@@ -85,8 +85,9 @@ The error codes are listed in xref:reference:sparql-endpoint.adoc#_errors[SPARQL
 The most common ones:
 
 * `MISSING_MODEL`: add the `model` parameter.
-* `MODEL_NOT_FOUND`: the model does not exist; create it first.
-* `FORBIDDEN`: you lack the permission for this model.
+* `UNAUTHORIZED`: send credentials, for example with `--user`.
+* `MODEL_NOT_FOUND`: the model does not exist, or you may not read it. Check the IRI and your permissions.
+* `FORBIDDEN`: you may read the model, but not change it.
 * `QUERY_TIMEOUT`: restrict the query, or raise the timeout in the configuration.
 
 == Next steps
