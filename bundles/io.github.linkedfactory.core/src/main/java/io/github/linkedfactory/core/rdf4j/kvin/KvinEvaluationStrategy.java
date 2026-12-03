@@ -38,6 +38,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -50,14 +51,17 @@ public class KvinEvaluationStrategy extends DefaultEvaluationStrategy {
     final ParameterScanner scanner;
     final ValueFactory vf;
     final Supplier<ExecutorService> executorService;
+    final Predicate<URI> readableContexts;
 
     public KvinEvaluationStrategy(Kvin kvin, Supplier<ExecutorService> executorService, ParameterScanner scanner, ValueFactory vf, Dataset dataset,
-                                  FederatedServiceResolver serviceResolver, Map<Value, Object> valueToData) {
+                                  FederatedServiceResolver serviceResolver, Map<Value, Object> valueToData,
+                                  Predicate<URI> readableContexts) {
         super(new KvinTripleSource(vf), dataset, serviceResolver);
         this.kvin = kvin;
         this.scanner = scanner;
         this.vf = vf;
         this.executorService = executorService;
+        this.readableContexts = readableContexts;
     }
 
     protected CloseableIteration<BindingSet> evaluate(StatementPattern stmt, final BindingSet bs)
@@ -202,7 +206,7 @@ public class KvinEvaluationStrategy extends DefaultEvaluationStrategy {
 
             if (subjectValue != null && subjectValue.isIRI()) {
                 Parameters params = scanner.getParameters(stmt.getObjectVar());
-                return new KvinEvaluationUtil(kvin, executorService).evaluate(KvinEvaluationStrategy.this, bs, params == null ? new Parameters() : params, stmt, dataset);
+                return new KvinEvaluationUtil(kvin, executorService, readableContexts).evaluate(KvinEvaluationStrategy.this, bs, params == null ? new Parameters() : params, stmt, dataset);
             }
         }
         return new EmptyIteration<>();
@@ -365,6 +369,10 @@ public class KvinEvaluationStrategy extends DefaultEvaluationStrategy {
 
     public Supplier<ExecutorService> getExecutorService() {
         return executorService;
+    }
+
+    public Predicate<URI> getReadableContexts() {
+        return readableContexts;
     }
 
     static class LongArrayComparator implements Comparator<long[]> {

@@ -58,7 +58,7 @@ Each request needs a permission on the model given with `model`, or on the defau
 |===
 
 The discovery routes `/kvin/properties` and `/**` need `acl:Read` as well.
-SPARQL queries with `SERVICE <kvin:>` are not restricted per model in the same way.
+SPARQL queries with `SERVICE <kvin:>` need `acl:Read` on every model whose measurements they read.
 See xref:explanation:security-model.adoc[] for how permissions are granted.
 
 == Retrieval parameters

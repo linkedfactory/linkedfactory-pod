@@ -114,9 +114,8 @@ Without credentials, the answer is `401`, or the login page in a browser; a logg
 Only a caller who may read the model but not change it gets `403`.
 
 SPARQL queries read measurements through `SERVICE <kvin:>`.
-Inside it, a `GRAPH` pattern can name any model as the context of the measurements, and that model's permissions are not checked.
-A caller who may read one model can therefore read the measurements of all models this way.
-Until this is fixed, do not rely on model permissions to keep measurements apart from callers who may run SPARQL queries.
+By default it reads the measurements of the queried model.
+A `GRAPH` pattern inside it can name another model; that model needs `acl:Read` as well, otherwise the pattern finds no measurements.
 
 The *file service* (`/files`) is not covered by model permissions.
 It does not check permissions per stored file, and restricting the RDF statement that links a file does not restrict the download.
