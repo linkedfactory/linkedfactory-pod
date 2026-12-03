@@ -49,6 +49,7 @@ The default runs compare `0`, which never archives, with `67108864` (64 MiB).
 The run writes its store to the temporary directory of Java; for long runs, pass `-jvmArgsAppend -Djava.io.tmpdir=<directory>` with enough free space.
 
 `IdStoreBenchmark` has the store types `leveldb`, `iceberg`, and `icebergCopy`, which is `IcebergIdStore` with a local copy of the mappings, as `KvinTiered` uses it.
+Set the number of new URIs per flush of `createHeavy` and `createHeavyConcurrent` with `-p newPerFlush`; the default runs compare `1`, `10`, and `100`.
 
 == Sustained ingestion results
 
@@ -94,6 +95,8 @@ Each trial of `IdStoreBenchmark` starts with 100,000 item URIs.
 |`lookupCold` |Looking up the IDs of 100 URIs one by one after opening the store again, per URI
 |`lookupColdBatch` |Looking up the IDs of 100 URIs with one call after opening the store again, per URI
 |`uriCold` |Looking up the URIs of 100 IDs one by one after opening the store again, per ID
+|`createHeavy` |Looking up the IDs of 100 distinct cached URIs, creating the IDs of `newPerFlush` new URIs with the same call, and flushing them, per flush
+|`createHeavyConcurrent` |Like `createHeavy`, with 4 threads that flush the same store at the same time, per flush
 |===
 
 An example run with `-w 2s -r 3s`:
