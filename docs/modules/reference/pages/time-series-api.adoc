@@ -33,12 +33,33 @@ For typical requests see xref:how-to:ingest-measurements.adoc[] and xref:how-to:
 
 DELETE removes the selected measurements permanently.
 Always give model, item, property, and time bounds explicitly.
-The route does not check model permissions, see xref:explanation:security-model.adoc[].
 
 A DELETE on `/kvin/values` with only the `model` parameter deletes all measurements of that model.
 It applies when none of `item`, `items`, `property`, `properties`, `from`, and `to` is given.
 The response is `{"deleted": <count>}` with the number of deleted values.
 The identifiers of the model, its items, and their properties are kept, so new measurements can be added to the model afterwards.
+
+== Permissions
+
+Each request needs a permission on the model given with `model`, or on the default model if the parameter is missing:
+
+[cols="1,2",options="header"]
+|===
+|Request |Required mode
+
+|GET, and POST with `application/x-www-form-urlencoded`
+|`acl:Read`
+
+|POST with measurements
+|`acl:Append`, `acl:Write`, or `acl:Control`
+
+|DELETE
+|`acl:Write` or `acl:Control`
+|===
+
+The discovery routes `/kvin/properties` and `/**` need `acl:Read` as well.
+SPARQL queries with `SERVICE <kvin:>` are not restricted per model in the same way.
+See xref:explanation:security-model.adoc[] for how permissions are granted.
 
 == Retrieval parameters
 
@@ -179,7 +200,7 @@ Explicitly handled errors use a JSON object with `code`, `message`, and optional
 
 |400
 |`INVALID_MODEL`
-|The supplied model cannot be resolved in the request context.
+|The model does not exist, or the caller may not read it.
 
 |400
 |`INVALID_PAYLOAD`
@@ -188,6 +209,14 @@ Explicitly handled errors use a JSON object with `code`, `message`, and optional
 |400
 |`LIMIT_TOO_LARGE`
 |The retrieval limit exceeds `500000`.
+
+|401
+|`UNAUTHORIZED`
+|The request has no credentials, and the model is not readable without them or does not exist. The response has the header `WWW-Authenticate: Basic realm="enilink"`.
+
+|403
+|`FORBIDDEN`
+|The caller may read the model, but not add or delete measurements.
 
 |500
 |`PROPERTIES_QUERY_FAILED`

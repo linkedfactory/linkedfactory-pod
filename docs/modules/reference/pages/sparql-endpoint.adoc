@@ -147,13 +147,17 @@ They do not use the JSON error format of the time-series API.
 |none
 |The bearer token is invalid or expired, see xref:reference:configuration.adoc#_bearer_tokens[Bearer tokens].
 
+|401
+|`UNAUTHORIZED`
+|The request has no credentials, and the model is not readable without them or does not exist. The response has the header `WWW-Authenticate: Basic realm="enilink"`.
+
 |403
 |`FORBIDDEN`
-|The caller may not access the model, or may not change it with an update.
+|The caller may read the model, but not change it with an update.
 
 |404
 |`MODEL_NOT_FOUND`
-|The model does not exist.
+|The model does not exist, or the caller may not read it.
 
 |406
 |`UNSUPPORTED_ACCEPT`

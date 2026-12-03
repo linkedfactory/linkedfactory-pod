@@ -67,9 +67,9 @@ The design has consequences that are worth knowing before you build on Pod.
 
 See xref:reference:configuration.adoc[].
 
-*Permissions cover the RDF side only.*
-Model permissions are checked for SPARQL, the model API, and the web interface.
-The time-series API and the file service do not check them, see xref:explanation:security-model.adoc[].
+*Permissions apply to models and their measurements, not to files.*
+Model permissions are checked for SPARQL, the model API, the web interface, and the time-series API.
+The file service does not check them, see xref:explanation:security-model.adoc[].
 
 *Query size is bounded per series.*
 The time-series API returns at most 10,000 values per series by default and rejects limits above 500,000.

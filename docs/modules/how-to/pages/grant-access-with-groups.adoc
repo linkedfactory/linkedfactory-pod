@@ -95,7 +95,8 @@ curl --user reader "$POD_URL/sparql" \
 ----
 
 The request succeeds.
-The same request without `--user` returns `403` with `FORBIDDEN`.
+The same request without `--user` returns `401` with `UNAUTHORIZED`.
+A user without a permission for the model gets `404` with `MODEL_NOT_FOUND`, as if the model did not exist.
 
 An update as `reader` is rejected, as `modeller` it succeeds:
 
@@ -106,8 +107,10 @@ curl --user modeller "$POD_URL/sparql" \
   --data-urlencode 'update=INSERT DATA { <urn:test> <http://www.w3.org/2000/01/rdf-schema#label> "test" }'
 ----
 
-These permissions apply to SPARQL, the model API, and the browser views.
-The time-series API and the file service do not check them; protect those as described in xref:how-to:secure-deployment.adoc[].
+An update as `reader` returns `403` with `FORBIDDEN`.
+
+These permissions apply to SPARQL, the model API, the browser views, and the time-series API.
+The file service does not check them; protect it as described in xref:how-to:secure-deployment.adoc[].
 
 == Next steps
 

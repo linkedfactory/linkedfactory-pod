@@ -60,7 +60,7 @@ The resource is a *model*, that is, a named graph identified by its IRI.
 |Reading the model.
 
 |`acl:Append`
-|Adding statements without changing existing ones. Not sufficient for SPARQL updates.
+|Adding measurements, and adding statements without changing existing ones. Not sufficient for SPARQL updates.
 
 |`acl:Write`
 |Changing the model. Does not include reading.
@@ -102,21 +102,28 @@ Writing ACL statements into an ordinary asset model therefore has no effect on a
 
 == What the permissions protect
 
-Model permissions are checked wherever eniLINK reads or writes RDF models:
+Model permissions are checked for:
 
 * SPARQL queries and updates on `/sparql`; an update needs `acl:Write` or `acl:Control`, since it can change any statement of the model
 * model import, export, replacement, and deletion on `/models` and `/vocab`
 * the browser views for models and resources
+* the time-series API on `/kvin`, with the model as the context of the measurements: reading needs `acl:Read`, adding measurements `acl:Append` or `acl:Write`, deleting them `acl:Write`
 
-Two interfaces are not covered by model permissions:
+A caller who may not read a model learns nothing about it.
+Without credentials, the answer is `401`, or the login page in a browser; a logged-in user gets `404` as if the model did not exist.
+Only a caller who may read the model but not change it gets `403`.
 
-* The *time-series API* (`/kvin/values` and the discovery routes) reads and writes the KVIN store directly. Its handler does not check model permissions for each request.
-* The *file service* (`/files`) does not check permissions per stored file. Restricting the RDF statement that links a file does not restrict the download.
+SPARQL queries read measurements through `SERVICE <kvin:>`.
+Inside it, a `GRAPH` pattern can name any model as the context of the measurements, and that model's permissions are not checked.
+A caller who may read one model can therefore read the measurements of all models this way.
+Until this is fixed, do not rely on model permissions to keep measurements apart from callers who may run SPARQL queries.
 
-Protect these interfaces at the network level, for example with a reverse proxy that only lets authorised clients reach them.
+The *file service* (`/files`) is not covered by model permissions.
+It does not check permissions per stored file, and restricting the RDF statement that links a file does not restrict the download.
+Protect it at the network level, for example with a reverse proxy that only lets authorised clients reach it.
 
 The JVM property `enilink.loginrequired=true` makes the browser interface require a login.
-It does not add permission checks to the interfaces above.
+It does not add permission checks to the file service.
 
 == Development defaults
 
