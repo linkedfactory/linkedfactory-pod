@@ -33,10 +33,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.concurrent.ThreadLocalRandom;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -49,8 +50,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * reports the time of one lookup.
  * <p>
  * The create-heavy benchmarks resemble puts that bring new items: each flush resolves
- * {@link #KNOWN_PER_FLUSH} known URIs and creates {@link CreateHeavy#newPerFlush} new IDs, so
- * that a store that commits each flush pays for many small commits.
+ * {@link #KNOWN_PER_FLUSH} distinct known URIs, which are cached, and creates
+ * {@link CreateHeavy#newPerFlush} new IDs, so that a store that commits each flush pays for many
+ * small commits.
  */
 @Fork(value = 1, jvmArgs = {"-Xmx2g", "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn"})
 @Warmup(iterations = 2)
@@ -91,6 +93,19 @@ public class IdStoreBenchmark {
 
 	static URI uri(int nr) {
 		return URIs.createURI("http://example.org/plant/line" + (nr % 50) + "/machine" + nr);
+	}
+
+	/**
+	 * Looks up all {@link #IDS} known URIs, so that the store caches their IDs.
+	 */
+	static void fillCaches(IdStore ids) {
+		for (int i = 0; i < IDS; i += BATCH) {
+			List<URI> uris = new ArrayList<>();
+			for (int nr = i; nr < i + BATCH; nr++) {
+				uris.add(uri(nr));
+			}
+			ids.getIds(uris, IdKind.ITEM, false);
+		}
 	}
 
 	static void close(IdStore store) throws Exception {
@@ -140,14 +155,7 @@ public class IdStoreBenchmark {
 		@Setup(Level.Trial)
 		public void open(Prepared prepared) throws Exception {
 			ids = prepared.store.open(prepared.dir);
-			// fill the caches
-			for (int i = 0; i < IDS; i += BATCH) {
-				List<URI> uris = new ArrayList<>();
-				for (int nr = i; nr < i + BATCH; nr++) {
-					uris.add(uri(nr));
-				}
-				ids.getIds(uris, IdKind.ITEM, false);
-			}
+			fillCaches(ids);
 		}
 
 		@TearDown(Level.Trial)
@@ -184,8 +192,8 @@ public class IdStoreBenchmark {
 	}
 
 	/**
-	 * The prepared store, opened once per trial, to which the create-heavy benchmarks add
-	 * new URIs in small batches. The store grows during the trial.
+	 * The prepared store, opened once per trial with filled caches, to which the create-heavy
+	 * benchmarks add new URIs in small batches. The store grows during the trial.
 	 */
 	@State(Scope.Benchmark)
 	public static class CreateHeavy {
@@ -197,10 +205,12 @@ public class IdStoreBenchmark {
 
 		IdStore ids;
 		final AtomicInteger created = new AtomicInteger();
+		final AtomicInteger threads = new AtomicInteger();
 
 		@Setup(Level.Trial)
 		public void open(Prepared prepared) throws Exception {
 			ids = prepared.store.open(prepared.dir);
+			fillCaches(ids);
 		}
 
 		@TearDown(Level.Trial)
@@ -211,18 +221,33 @@ public class IdStoreBenchmark {
 		/**
 		 * Resolves known URIs and new URIs with one call, and flushes the new IDs.
 		 */
-		Map<URI, Long> createAndFlush() {
-			ThreadLocalRandom random = ThreadLocalRandom.current();
-			List<URI> uris = new ArrayList<>(KNOWN_PER_FLUSH + newPerFlush);
-			for (int i = 0; i < KNOWN_PER_FLUSH; i++) {
-				uris.add(uri(random.nextInt(IDS)));
+		Map<URI, Long> createAndFlush(Random random) {
+			Set<URI> known = new LinkedHashSet<>();
+			while (known.size() < KNOWN_PER_FLUSH) {
+				known.add(uri(random.nextInt(IDS)));
 			}
+			List<URI> uris = new ArrayList<>(KNOWN_PER_FLUSH + newPerFlush);
+			uris.addAll(known);
 			for (int i = 0; i < newPerFlush; i++) {
 				uris.add(URIs.createURI("http://example.org/plant/new/machine" + created.getAndIncrement()));
 			}
 			Map<URI, Long> result = ids.getIds(uris, IdKind.ITEM, true);
 			ids.flush();
 			return result;
+		}
+	}
+
+	/**
+	 * The random numbers of one benchmark thread, with a seed per thread, so that each run
+	 * picks the same known URIs.
+	 */
+	@State(Scope.Thread)
+	public static class ThreadRandom {
+		Random random;
+
+		@Setup(Level.Trial)
+		public void seed(CreateHeavy state) {
+			random = new Random(state.threads.incrementAndGet());
 		}
 	}
 
@@ -309,15 +334,15 @@ public class IdStoreBenchmark {
 	}
 
 	/**
-	 * Resolves {@link #KNOWN_PER_FLUSH} known URIs, creates
+	 * Resolves {@link #KNOWN_PER_FLUSH} distinct cached URIs, creates
 	 * {@link CreateHeavy#newPerFlush} new IDs, and flushes them. JMH reports the time of one
 	 * flush.
 	 */
 	@Benchmark
 	@BenchmarkMode(Mode.AverageTime)
 	@OutputTimeUnit(TimeUnit.MILLISECONDS)
-	public Map<URI, Long> createHeavy(CreateHeavy state) {
-		return state.createAndFlush();
+	public Map<URI, Long> createHeavy(CreateHeavy state, ThreadRandom random) {
+		return state.createAndFlush(random.random);
 	}
 
 	/**
@@ -328,7 +353,7 @@ public class IdStoreBenchmark {
 	@BenchmarkMode(Mode.AverageTime)
 	@OutputTimeUnit(TimeUnit.MILLISECONDS)
 	@Threads(CONCURRENT_THREADS)
-	public Map<URI, Long> createHeavyConcurrent(CreateHeavy state) {
-		return state.createAndFlush();
+	public Map<URI, Long> createHeavyConcurrent(CreateHeavy state, ThreadRandom random) {
+		return state.createAndFlush(random.random);
 	}
 }
