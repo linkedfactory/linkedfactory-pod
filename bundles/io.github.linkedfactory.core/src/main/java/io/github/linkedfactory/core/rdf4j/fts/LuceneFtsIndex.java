@@ -53,6 +53,11 @@ public class LuceneFtsIndex implements AutoCloseable {
 	private static final String ENTRY_FIELD = "_entry";
 	private static final String ALL_TEXT_FIELD = "_all";
 	private static final String CONTEXT_FIELD = "_context";
+	// field/context/language/datatype are an IRI or a BCP 47 language tag, both of which are
+	// grammatically forbidden from containing control characters, so they must never contain
+	// SEP. value has no such restriction, but it is always the last of the 6 split limit
+	// positions in encode()/decodeEntries(), so any SEP characters inside it stay part of the
+	// value instead of being parsed as a field boundary.
 	private static final char SEP = '\u0001';
 	private static final int BATCH_CHUNK_SIZE = 2_000;
 	private static final int LARGE_DOCUMENT_ENTRY_WARNING_THRESHOLD = 10_000;
