@@ -6,6 +6,8 @@ import net.enilink.platform.core.security.{ISecureModelSet, SecurityUtil}
 import net.enilink.vocab.acl.WEBACL
 
 import java.util
+import java.util.concurrent.ConcurrentHashMap
+import java.util.function.Predicate
 
 /**
  * Decides with the Web ACL rules of a model whether agents may access the measurements
@@ -30,6 +32,19 @@ object KvinAccess {
       }
       case _ => true
     }
+
+  /**
+   * A test for the contexts whose measurements the agents may read. It may be used in other threads than the
+   * one that created it, for example by asynchronous parts of a SPARQL query, and remembers its results.
+   */
+  def readableContexts(modelSet: IModelSet, agents: util.Collection[URI]): Predicate[URI] = {
+    val results = new ConcurrentHashMap[URI, java.lang.Boolean]
+    context => results.computeIfAbsent(context, c => {
+      val uow = modelSet.getUnitOfWork
+      uow.begin()
+      try Boolean.box(isAllowed(modelSet, c, agents, Operation.Read)) finally uow.end()
+    }).booleanValue
+  }
 
   private def mayChange(mode: IReference): Boolean =
     WEBACL.MODE_WRITE.equals(mode) || WEBACL.MODE_CONTROL.equals(mode)

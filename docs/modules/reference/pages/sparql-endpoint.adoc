@@ -110,6 +110,10 @@ Write each property as an IRI with the scheme `kvin`, for example `<kvin:time>` 
 
 Values are returned newest first: by descending time, nanoseconds, and sequence number.
 
+The values come from the model given with `model`.
+A `GRAPH` pattern inside `SERVICE <kvin:>` reads the values of another model instead.
+If the caller may not read that model, the pattern finds no values.
+
 == Errors
 
 Errors are returned as plain text that starts with the error code.
