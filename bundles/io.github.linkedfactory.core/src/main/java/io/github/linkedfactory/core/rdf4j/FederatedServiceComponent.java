@@ -12,6 +12,7 @@ import io.github.linkedfactory.core.rdf4j.fts.FtsSail;
 import io.github.linkedfactory.core.rdf4j.io.SPARQLResultsParquetWriterFactory;
 import io.github.linkedfactory.core.rdf4j.kvin.KvinFederatedService;
 import io.github.linkedfactory.core.rdf4j.kvin.functions.DateTimeFunction;
+import net.enilink.komma.core.URI;
 import net.enilink.komma.model.IModelSet;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.AbstractFederatedServiceResolver;
@@ -28,6 +29,7 @@ import org.osgi.service.component.annotations.*;
 import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Predicate;
 
 @Component
 public class FederatedServiceComponent {
@@ -72,15 +74,22 @@ public class FederatedServiceComponent {
 						if (serviceUrl.startsWith("aas-api:")) {
 							return new AasFederatedService(serviceUrl.replaceFirst("^aas-api:", ""), this::getExecutorService);
 						} else if (serviceUrl.equals("kvin:")) {
-							return new KvinFederatedService(kvin,
-									this::getExecutorService,
-									() -> contextProvider == null ? Kvin.DEFAULT_CONTEXT : contextProvider.getContext(),
-									false);
+							return new KvinFederatedService(kvin, this::getExecutorService, new ContextProvider() {
+								@Override
+								public URI getContext() {
+									return currentContext();
+								}
+
+								@Override
+								public Predicate<URI> getReadableContexts() {
+									return contextProvider == null ? context -> true : contextProvider.getReadableContexts();
+								}
+							}, false);
 						} else if (getKvinServiceUrl(serviceUrl).isPresent()) {
 							String url = getKvinServiceUrl(serviceUrl).get();
+							// the remote endpoint checks the access to its contexts itself
 							return new KvinFederatedService(new KvinHttp(url), this::getExecutorService,
-									() -> contextProvider == null ? Kvin.DEFAULT_CONTEXT : contextProvider.getContext(),
-									true);
+									FederatedServiceComponent.this::currentContext, true);
 						} else if (serviceUrl.startsWith("fts:")) {
 							return ftsServiceResolver.getService(serviceUrl);
 						}
@@ -102,6 +111,10 @@ public class FederatedServiceComponent {
 			ftsServiceResolver.shutDown();
 			ftsServiceResolver = null;
 		}
+	}
+
+	private URI currentContext() {
+		return contextProvider == null ? Kvin.DEFAULT_CONTEXT : contextProvider.getContext();
 	}
 
 	private Optional<String> getKvinServiceUrl(String serviceUrl) {

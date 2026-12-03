@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.query.algebra.evaluation.QueryBindingSet;
 
 import java.util.*;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static io.github.linkedfactory.core.rdf4j.common.Conversions.*;
@@ -50,10 +51,12 @@ public class KvinEvaluationUtil {
 
 	private final Kvin kvin;
 	private final Supplier<ExecutorService> executorService;
+	private final Predicate<URI> readableContexts;
 
-	public KvinEvaluationUtil(Kvin kvin, Supplier<ExecutorService> executorService) {
+	public KvinEvaluationUtil(Kvin kvin, Supplier<ExecutorService> executorService, Predicate<URI> readableContexts) {
 		this.kvin = kvin;
 		this.executorService = executorService;
+		this.readableContexts = readableContexts;
 	}
 
 	public static net.enilink.komma.core.URI toKommaUri(Value value) {
@@ -95,6 +98,10 @@ public class KvinEvaluationUtil {
 	protected CloseableIteration<BindingSet> evaluate(
 			KvinEvaluationStrategy strategy, List<URI> items, List<URI> properties, URI context,
 			ParameterValues pv, Parameters params, BindingSet baseBindings, StatementPattern stmt, Dataset dataset) {
+		// contexts given by GRAPH may differ from the default graphs of the query and are checked here
+		if (context != null && !readableContexts.test(context)) {
+			return new EmptyIteration<>();
+		}
 		final ValueFactory vf = strategy.getValueFactory();
 		// the value of item is already known at this point
 		// if item is null then it would have to be fetched from the
