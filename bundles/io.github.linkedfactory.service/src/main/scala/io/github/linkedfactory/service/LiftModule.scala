@@ -19,6 +19,7 @@ import io.github.linkedfactory.core.kvin.Kvin
 import io.github.linkedfactory.core.rdf4j.ContextProvider
 import net.enilink.komma.core.{IReference, URI, URIs}
 import net.enilink.komma.em.concepts.IResource
+import net.enilink.platform.core.security.SecurityUtil
 import net.enilink.platform.lift.LiftService
 import net.enilink.platform.lift.sitemap.{AddMenusAfter, Menus}
 import net.enilink.platform.lift.util.Globals
@@ -34,6 +35,7 @@ import org.osgi.framework.{FrameworkUtil, ServiceReference}
 import org.osgi.util.tracker.ServiceTracker
 
 import java.util
+import java.util.function.Predicate
 import scala.language.implicitConversions
 
 /**
@@ -69,6 +71,11 @@ class LiftModule {
     Option(FrameworkUtil.getBundle(getClass)).foreach { bundle =>
       bundle.getBundleContext.registerService(classOf[ContextProvider], new ContextProvider {
         def getContext(): URI = Globals.contextModel.vend.map(_.getURI).openOr(Kvin.DEFAULT_CONTEXT)
+
+        override def getReadableContexts(): Predicate[URI] = Globals.contextModelSet.vend match {
+          case Full(modelSet) => KvinAccess.readableContexts(modelSet, SecurityUtil.getAgents())
+          case _ => _ => true
+        }
       }, new util.Hashtable[String, Any]())
     }
 

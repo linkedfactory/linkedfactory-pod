@@ -15,6 +15,7 @@ import org.junit.Assert.{assertFalse, assertTrue}
 import org.junit.{After, Before, Test}
 
 import java.util
+import java.util.concurrent.Executors
 
 class KvinAccessTest {
   private val model = URIs.createURI("http://example.org/model")
@@ -95,6 +96,17 @@ class KvinAccessTest {
   def groupsGrantTheirRights(): Unit = {
     assertTrue(allowed(Operation.Read, stranger, readers))
     assertFalse(allowed(Operation.Append, stranger, readers))
+  }
+
+  @Test
+  def readableContextsWorkInOtherThreads(): Unit = {
+    val readable = KvinAccess.readableContexts(modelSet, util.List.of(stranger, readers))
+    val other = URIs.createURI("http://example.org/other")
+    val results = Executors.newSingleThreadExecutor()
+    try {
+      assertTrue(results.submit(() => readable.test(model)).get())
+      assertFalse(results.submit(() => readable.test(other)).get())
+    } finally results.shutdown()
   }
 
   @Test

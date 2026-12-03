@@ -5,6 +5,7 @@ import io.github.linkedfactory.core.rdf4j.ContextProvider;
 import io.github.linkedfactory.core.rdf4j.common.query.*;
 import io.github.linkedfactory.core.rdf4j.kvin.query.KvinFetchOptimizer;
 import io.github.linkedfactory.core.rdf4j.kvin.query.ParameterScanner;
+import net.enilink.komma.core.URI;
 import org.eclipse.rdf4j.common.exception.RDF4JException;
 import org.eclipse.rdf4j.common.iteration.*;
 import org.eclipse.rdf4j.model.Value;
@@ -23,6 +24,7 @@ import org.eclipse.rdf4j.query.impl.SimpleDataset;
 
 import java.util.*;
 import java.util.concurrent.ExecutorService;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 public class KvinFederatedService implements FederatedService {
@@ -98,10 +100,13 @@ public class KvinFederatedService implements FederatedService {
 
         Map<Value, Object> valueToData = new WeakHashMap<>();
         SimpleDataset dataset = new SimpleDataset();
+        Predicate<URI> readableContexts = context -> true;
         if (this.contextProvider != null) {
             dataset.addDefaultGraph(vf.createIRI(this.contextProvider.getContext().toString()));
+            readableContexts = this.contextProvider.getReadableContexts();
         }
-        EvaluationStrategy strategy = new KvinEvaluationStrategy(kvin, executorService, scanner, vf, dataset, null, valueToData);
+        EvaluationStrategy strategy = new KvinEvaluationStrategy(kvin, executorService, scanner, vf, dataset, null,
+                valueToData, readableContexts);
         List<CloseableIteration<BindingSet>> resultIters = new ArrayList<>();
 
         var precompiled = strategy.precompile(service.getArg());
