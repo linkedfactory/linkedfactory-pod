@@ -8,8 +8,8 @@ The feature comes from eniLINK; xref:explanation:security-model.adoc[] explains 
 
 == Before you start
 
-* You can edit the platform configuration and a JAAS file, and restart Pod.
-** Docker image: `config.ttl` in the workspace volume. Copy `configurations/jaas.conf` of the repository next to it, so that the browser login keeps working, and add `login:jaasConfigUrl <jaas.conf>` to the configuration, see xref:reference:configuration.adoc#_login[Login].
+* You can edit the platform configuration and the login configuration, and restart Pod.
+** Docker image: `config.ttl` in the workspace volume, and a file with the login entry that you mount into the container.
 ** Local launch from `launch/equinox`: `configurations/default.ttl` and `configurations/jaas.conf`
 * Your provider issues access tokens for Pod and puts the user's roles into a claim.
   In Entra ID, this is an app registration for Pod with app roles that are assigned to users or groups.
@@ -34,7 +34,7 @@ Note these values:
 
 |Issuer
 |Claim `iss`
-|Entra ID: `\https://login.microsoftonline.com/<tenant-id>/v2.0` +
+|Entra ID: `\https://login.microsoftonline.com/TENANT_ID/v2.0` +
 Keycloak: `\https://<host>/realms/<realm>`
 
 |Audience
@@ -54,31 +54,69 @@ Keycloak: `realm_access.roles`
 
 |Key set URL
 |`jwks_uri` in `<issuer>/.well-known/openid-configuration`
-|Entra ID: `\https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys`
+|Entra ID: `\https://login.microsoftonline.com/TENANT_ID/discovery/v2.0/keys`
 |===
 
 In Entra ID, do not use `sub` as user claim: it differs per application, so the same person would get a different identity in each application.
 
-== Add a login entry to the JAAS file
+== Add a login entry
 
-Add an entry named `Bearer` to the JAAS file, with the values from above:
+Add a login entry named `Bearer` with the values from above.
+Replace `TENANT_ID` and `APPLICATION_ID` with the IDs of your Entra tenant and of Pod's app registration, or use the values of your provider.
+
+Pod uses this entry for every request with a bearer token.
+Without it, Pod ignores bearer tokens.
+xref:reference:configuration.adoc#_bearer_tokens[Bearer tokens] lists all options, for example how to map a role to a group with another name.
+
+=== Docker image
+
+Save the entry as `jaas-bearer.xml`:
+
+[source,xml]
+----
+<blueprint xmlns="http://www.osgi.org/xmlns/blueprint/v1.0.0"
+           xmlns:jaas="http://karaf.apache.org/xmlns/jaas/v1.1.0">
+  <jaas:config name="Bearer">
+    <jaas:module className="net.enilink.platform.security.oidc.OidcLoginModule" flags="required">
+      jwksUrl = https://login.microsoftonline.com/TENANT_ID/discovery/v2.0/keys
+      issuer = https://login.microsoftonline.com/TENANT_ID/v2.0
+      audience = APPLICATION_ID
+      userClaim = oid
+      groupsClaim = roles
+    </jaas:module>
+  </jaas:config>
+</blueprint>
+----
+
+Mount it into the directory `/linkedfactory-pod/deploy` of the container:
+
+[source,bash]
+----
+docker run --name linkedfactory-pod \
+  --publish 127.0.0.1:8080:8080 \
+  --volume linkedfactory-pod-workspace:/linkedfactory-pod/workspace \
+  --volume "$PWD/jaas-bearer.xml:/linkedfactory-pod/deploy/jaas-bearer.xml:ro" \
+  linkedfactory/linkedfactory-pod
+----
+
+In the server distribution without Docker, copy the file to its `deploy` directory.
+
+=== Local launch
+
+Add the entry to `configurations/jaas.conf`:
 
 [source]
 ----
 Bearer {
     org.eclipse.equinox.security.auth.module.ExtensionLoginModule required
         extensionId="net.enilink.platform.security.oidc.OidcLoginModule"
-        jwksUrl="https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys"
-        issuer="https://login.microsoftonline.com/<tenant-id>/v2.0"
-        audience="<application ID of Pod>"
+        jwksUrl="https://login.microsoftonline.com/TENANT_ID/discovery/v2.0/keys"
+        issuer="https://login.microsoftonline.com/TENANT_ID/v2.0"
+        audience="APPLICATION_ID"
         userClaim="oid"
         groupsClaim="roles";
 };
 ----
-
-Pod uses this entry for every request with a bearer token.
-Without it, Pod ignores bearer tokens.
-xref:reference:configuration.adoc#_bearer_tokens[Bearer tokens] lists all options, for example how to map a role to a group with another name.
 
 == Grant the roles access to models
 
@@ -110,7 +148,7 @@ Roles without an authorization grant nothing.
 
 == Restart Pod
 
-eniLINK reads the JAAS file and the permissions at startup.
+eniLINK reads the login entries and the permissions at startup.
 Restart Pod after changing them.
 
 == Check the result

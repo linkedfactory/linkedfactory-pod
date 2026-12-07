@@ -113,16 +113,29 @@ login:
     ] .
 ----
 
-`login:jaasConfigName` must match an entry in the JAAS file; Pod's `configurations/jaas.conf` defines `LinkedFactory-POD` with eniLINK's `EnilinkLoginModule`.
+`login:jaasConfigName` must match a login entry; Pod defines `LinkedFactory-POD` with eniLINK's `EnilinkLoginModule`.
 Several login methods can be configured; `rdfs:label` is the name shown in the browser.
 Without this configuration, eniLINK uses its own JAAS file and a method named `eniLINK`.
+
+Where the login entries are defined depends on how Pod runs:
+
+[cols="1,2",options="header"]
+|===
+|Runtime |Login entries
+
+|Docker image and server distribution
+|XML files with `jaas:config` elements in the directory `deploy`, read by Karaf. `deploy/jaas-karaf-1.1.0.xml` defines `LinkedFactory-POD`. `login:jaasConfigUrl` does not apply here.
+
+|Local launch from `launch/equinox`
+|The JAAS file given by `login:jaasConfigUrl`, here `configurations/jaas.conf`.
+|===
 
 The JVM property `enilink.loginrequired=true` makes the browser interface require a login.
 It does not change model permissions or protect the time-series API.
 
 === Bearer tokens
 
-Requests with the header `Authorization: Bearer <token>` are authenticated with the JAAS entry named by `login:bearerJaasConfigName`:
+Requests with the header `Authorization: Bearer <token>` are authenticated with the login entry named by `login:bearerJaasConfigName`:
 
 [source,turtle]
 ----
@@ -130,7 +143,7 @@ login: login:bearerJaasConfigName "Bearer" .
 ----
 
 Default: `Bearer`.
-If the JAAS file has no entry with this name, Pod ignores bearer tokens.
+If there is no login entry with this name, Pod ignores bearer tokens.
 xref:how-to:accept-oauth-tokens.adoc[] shows a complete setup.
 
 [cols="2,3",options="header"]

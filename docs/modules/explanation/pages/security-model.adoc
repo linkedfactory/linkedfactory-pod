@@ -25,7 +25,7 @@ user:reader a foaf:Agent ; auth:password "change-me" .
 eniLINK recognises a caller in three ways:
 
 * *HTTP Basic*: a client sends user name and password with each request. eniLINK checks them against the local accounts. This is the usual way for scripts and collectors.
-* *Browser login*: the login page uses the JAAS login context configured in `config.ttl` (in Pod: `LinkedFactory-POD` with eniLINK's `EnilinkLoginModule`, see `configurations/jaas.conf`). The identity is then kept in the HTTP session.
+* *Browser login*: the login page uses the JAAS login context configured in `config.ttl` (in Pod: `LinkedFactory-POD` with eniLINK's `EnilinkLoginModule`, see xref:reference:configuration.adoc#_login[Login]). The identity is then kept in the HTTP session.
 * *Bearer token*: an application sends an OAuth 2.0 access token of an identity provider such as Microsoft Entra ID or Keycloak. eniLINK checks the token's signature and claims; the user comes from the token and does not need an account in Pod. This suits applications that already log their users in with the provider.
 
 The ways are independent.

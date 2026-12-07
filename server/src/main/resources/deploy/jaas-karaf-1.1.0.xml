@@ -8,4 +8,20 @@
 			mode = standalone
 		</jaas:module>
 	</jaas:config>
+
+	<!--
+	Accept OAuth access tokens of an identity provider, see the how-to
+	"Accept OAuth tokens from an identity provider" in the documentation.
+	An entry named "Bearer" enables them.
+
+	<jaas:config name="Bearer">
+		<jaas:module className="net.enilink.platform.security.oidc.OidcLoginModule" flags="required">
+			jwksUrl = https://login.microsoftonline.com/TENANT_ID/discovery/v2.0/keys
+			issuer = https://login.microsoftonline.com/TENANT_ID/v2.0
+			audience = APPLICATION_ID
+			userClaim = oid
+			groupsClaim = roles
+		</jaas:module>
+	</jaas:config>
+	-->
 </blueprint>
