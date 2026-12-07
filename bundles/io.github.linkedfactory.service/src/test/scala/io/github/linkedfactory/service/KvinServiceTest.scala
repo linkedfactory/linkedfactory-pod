@@ -90,7 +90,9 @@ object TestData {
  * Unit tests for the KVIN service endpoint
  */
 class KvinServiceTest {
-  private val kvinService: KvinService = new KvinService("kvin" :: Nil, KvinServiceTest.store) {
+  private val kvinService: KvinService = serviceFor(() => Some(KvinServiceTest.store))
+
+  private def serviceFor(store: () => Option[Kvin]): KvinService = new KvinService("kvin" :: Nil, store) {
     override def apply(in: Req): () => Box[LiftResponse] = {
       try {
         Globals.contextModelSet.vend.map(_.getUnitOfWork.begin)
@@ -155,6 +157,22 @@ class KvinServiceTest {
       method = "OPTIONS"
     }
     assertEquals(Full(200), kvinRest(toReq(req))().map(_.toResponse.code))
+  }
+
+  @Test
+  def storeNotAvailableYet(): Unit = {
+    var store: Option[Kvin] = None
+    val service = serviceFor(() => store)
+    val req = toReq(new MockHttpServletRequest(baseUrl) {
+      method = "GET"
+      headers = (("Accept", "application/json" :: Nil) :: Nil).toMap
+    })
+    val unavailable = service(req)().map(_.toResponse).openOr(null)
+    assertEquals(503, unavailable.code)
+    assertTrue(responseBody(unavailable).contains("STORE_UNAVAILABLE"))
+
+    store = Some(KvinServiceTest.store)
+    assertEquals(Full(200), service(req)().map(_.toResponse.code))
   }
 
   @Test

@@ -30,7 +30,8 @@ import net.enilink.vocab.rdf.RDF
 import net.liftweb.common.Box
 import net.liftweb.http.{RequestVar, S}
 import org.eclipse.core.runtime.Platform
-import org.osgi.framework.FrameworkUtil
+import org.osgi.framework.{FrameworkUtil, ServiceReference}
+import org.osgi.util.tracker.{ServiceTracker, ServiceTrackerCustomizer}
 import org.slf4j.LoggerFactory
 
 import java.security.PrivilegedExceptionAction
@@ -84,37 +85,66 @@ object Data {
   // caches currentModel for each request
   object modelForRequest extends RequestVar[Box[IModel]](currentModel)
 
-  private def getKvin(): Option[Kvin] = {
-    Option(bundleContext).flatMap(ctx =>
-      Option(ctx.getServiceReference(classOf[Kvin])).map(ref => ctx.getService(ref)))
+  private val hierarchyListener = new KvinListener {
+    override def entityCreated(item: URI): Unit = {
+      // FIXME: add/use actual subject via session/token/...
+      modelForRequest.foreach { m =>
+        val uow = Globals.contextModelSet.vend.map(_.getUnitOfWork)
+        createHierarchyExecutor.submit(new Runnable {
+          override def run(): Unit = {
+            Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () => {
+              uow.foreach(_.begin())
+              try {
+                withTransaction(m.getManager) { manager =>
+                  createHierarchy(item, manager)
+                }
+              } finally {
+                uow.foreach(_.end())
+              }
+            })
+          }
+        })
+      }
+    }
+
+    override def valueAdded(item: URI, property: URI, context: URI, time: Long, seqNr: Long, value: Any): Unit = {
+    }
   }
 
-  val kvin: Option[Kvin] = getKvin() map { kvin =>
-    kvin.addListener(new KvinListener {
-      override def entityCreated(item: URI): Unit = {
-        // FIXME: add/use actual subject via session/token/...
-        modelForRequest.foreach { m =>
-          val uow = Globals.contextModelSet.vend.map(_.getUnitOfWork)
-          createHierarchyExecutor.submit(new Runnable {
-            override def run(): Unit = {
-              Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () => {
-                uow.foreach(_.begin())
-                try {
-                  withTransaction(m.getManager) { manager =>
-                    createHierarchy(item, manager)
-                  }
-                } finally {
-                  uow.foreach(_.end())
-                }
-              })
-            }
-          })
+  // KvinManager registers the store when it is opened, which may be after Data is initialized
+  private val kvinTracker: Option[ServiceTracker[Kvin, Kvin]] = Option(bundleContext).map { ctx =>
+    val tracker = new ServiceTracker[Kvin, Kvin](ctx, classOf[Kvin], new ServiceTrackerCustomizer[Kvin, Kvin] {
+      override def addingService(reference: ServiceReference[Kvin]): Kvin = {
+        val kvin = ctx.getService(reference)
+        try {
+          setUp(kvin)
+        } catch {
+          case e: Exception => log.error("Failed to set up the data model for the value store", e)
         }
+        kvin
       }
 
-      override def valueAdded(item: URI, property: URI, context: URI, time: Long, seqNr: Long, value: Any): Unit = {
+      override def modifiedService(reference: ServiceReference[Kvin], kvin: Kvin): Unit = {
+      }
+
+      override def removedService(reference: ServiceReference[Kvin], kvin: Kvin): Unit = {
+        kvin.removeListener(hierarchyListener)
+        ctx.ungetService(reference)
       }
     })
+    tracker.open()
+    tracker
+  }
+
+  /**
+   * The value store, or none while it is not registered yet.
+   */
+  def kvin: Option[Kvin] = kvinTracker.flatMap(tracker => Option(tracker.getService))
+
+  def close(): Unit = kvinTracker.foreach(_.close())
+
+  private def setUp(kvin: Kvin): Unit = {
+    kvin.addListener(hierarchyListener)
 
     Subject.callAs(SecurityUtil.SYSTEM_USER_SUBJECT, () =>
       Globals.contextModelSet.vend.map { modelSet =>
@@ -139,7 +169,6 @@ object Data {
         }
       }
     )
-    kvin
   }
 
   private def createHierarchy(uri: URI, em: IEntityManager): Unit = {

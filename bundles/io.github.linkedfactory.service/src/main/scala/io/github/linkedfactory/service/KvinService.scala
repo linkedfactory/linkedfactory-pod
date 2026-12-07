@@ -39,8 +39,16 @@ import java.util
 import java.util.Date
 import scala.jdk.CollectionConverters.*
 
-class KvinService(path: List[String], store: Kvin) extends RestHelper with Loggable {
+/**
+ * @param currentStore the store, or none while it is not available yet
+ */
+class KvinService(path: List[String], currentStore: () => Option[Kvin]) extends RestHelper with Loggable {
+  def this(path: List[String], store: Kvin) = this(path, () => Some(store))
+
   val MAX_LIMIT = 500000
+
+  // only used after serve has checked that the store is available
+  private def store: Kvin = currentStore().getOrElse(throw new IllegalStateException("The value store is not available."))
   private val CSV_GROUPING_WINDOW_SIZE = 6000
   val valueProperty: URI = URIs.createURI("value")
 
@@ -125,6 +133,8 @@ class KvinService(path: List[String], store: Kvin) extends RestHelper with Logga
     // support OPTIONS requests
     case list Options req if isApiPath(list) =>
       InMemoryResponse(Array(), responseHeaders, S.responseCookies, 200)
+    case req if isApiPath(req.path.partPath) && currentStore().isEmpty =>
+      createErrorResponse(503, "STORE_UNAVAILABLE", "The value store is not available yet. Please try again later.")
     case list Get req if list.endsWith("values" :: Nil) => serveValues(list, responseType(req))
     case list Post req if list.endsWith("values" :: Nil) &&
       req.contentType.exists(_ == "application/x-www-form-urlencoded") => serveValues(list, responseType(req))
