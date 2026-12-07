@@ -87,14 +87,9 @@ class LiftModule {
       LiftModule.versionInfo = version + " (build: " + commitId + ")"
     }
 
-    // initialize data object and value store service
-    // FIXME: initialize value store differently (not as side-effect of Data ctor)
-    Data.kvin map { kvin =>
-      shutdownHooks :+= (() => kvin.close())
-      val kvinSvc = FrameworkUtil.getBundle(getClass).getBundleContext.registerService(classOf[Kvin], kvin, new util.Hashtable[String, Object]())
-      shutdownHooks :+= (() => kvinSvc.unregister())
-      LiftRules.statelessDispatch.append(new KvinService("kvin" :: Nil, kvin))
-    }
+    // the value store is registered by KvinManager, possibly only after the boot
+    shutdownHooks :+= (() => Data.close())
+    LiftRules.statelessDispatch.append(new KvinService("kvin" :: Nil, () => Data.kvin))
 
     // ensure that the fixed data model is always used
     Globals.contextModelRules.append {

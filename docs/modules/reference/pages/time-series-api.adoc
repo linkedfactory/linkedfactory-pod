@@ -237,6 +237,10 @@ Explicitly handled errors use a JSON object with `code`, `message`, and optional
 |501
 |`DELETE_CONTEXT_NOT_SUPPORTED`
 |The configured value store cannot delete all measurements of a model.
+
+|503
+|`STORE_UNAVAILABLE`
+|The value store is not available: it is still being opened after Pod has started, or it could not be opened, see the log. Retry the request later.
 |===
 
 Other failures can return a different body.
