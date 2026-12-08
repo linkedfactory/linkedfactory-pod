@@ -2,6 +2,10 @@ package io.github.linkedfactory.core.kvin.iceberg;
 
 import io.github.linkedfactory.core.kvin.Kvin;
 import io.github.linkedfactory.core.kvin.KvinTuple;
+import io.github.linkedfactory.core.kvin.Record;
+import io.github.linkedfactory.core.kvin.ids.IdKind;
+import io.github.linkedfactory.core.kvin.ids.IdStore;
+import io.github.linkedfactory.core.kvin.records.KvinRecord;
 import net.enilink.commons.iterator.IExtendedIterator;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
@@ -18,6 +22,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -26,6 +31,12 @@ import java.util.concurrent.TimeUnit;
  * <p>Data is ingested like a live system: each put covers one time window for
  * all series, so the Iceberg table consists of one compacted file plus several
  * small recent files. Run with {@link #main(String[])} from the test classpath.</p>
+ *
+ * <p>The parameter {@code values} selects the stored values: {@code double} numbers, or
+ * records with four fields, one of them a URI. {@code recordIds} stores the records with
+ * {@link KvinIceberg#put(Iterable)}, which encodes their URIs as IDs. {@code recordUris} writes
+ * them to the record store directly, which encodes them with their URIs, as KvinIceberg did
+ * before it used IDs. The setup prints the size of the data files.</p>
  */
 @State(Scope.Benchmark)
 @Fork(value = 1, jvmArgs = {"-Xmx2g", "-Dorg.slf4j.simpleLogger.defaultLogLevel=warn"})
@@ -42,8 +53,17 @@ public class KvinIcebergPointQueryBenchmark {
 	static final long START = 1_700_000_000_000L;
 	static final long END = START + (long) (WINDOWS * VALUES_PER_WINDOW - 1) * STEP;
 
+	static final URI VOCAB_VALUE = URIs.createURI("http://example.org/vocab/measurement#value");
+	static final URI VOCAB_UNIT = URIs.createURI("http://example.org/vocab/measurement#unit");
+	static final URI VOCAB_QUALITY = URIs.createURI("http://example.org/vocab/measurement#quality");
+	static final URI VOCAB_STATUS = URIs.createURI("http://example.org/vocab/measurement#status");
+	static final URI UNIT = URIs.createURI("http://qudt.org/vocab/unit/DEG_C");
+
+	@Param({"double", "recordIds", "recordUris"})
+	String values;
+
 	File directory;
-	Kvin store;
+	KvinIceberg store;
 	URI[] items;
 	URI[] properties;
 	int counter;
@@ -73,12 +93,44 @@ public class KvinIcebergPointQueryBenchmark {
 				for (int p = 0; p < PROPERTIES; p++) {
 					for (int v = 0; v < VALUES_PER_WINDOW; v++) {
 						long time = START + (long) (w * VALUES_PER_WINDOW + v) * STEP;
-						batch.add(new KvinTuple(Kvin.DEFAULT_CONTEXT, items[i], properties[p], time, 0, (double) time));
+						batch.add(new KvinTuple(Kvin.DEFAULT_CONTEXT, items[i], properties[p], time, 0, value(time)));
 					}
 				}
 			}
-			store.put(batch);
+			if (values.equals("recordUris")) {
+				putWithUris(batch);
+			} else {
+				store.put(batch);
+			}
 		}
+		long bytes;
+		try (var files = Files.walk(directory.toPath().resolve("iceberg").resolve("data"))) {
+			bytes = files.filter(Files::isRegularFile).mapToLong(f -> f.toFile().length()).sum();
+		}
+		System.out.printf("%nData files of %s: %d bytes%n", values, bytes);
+	}
+
+	private Object value(long time) {
+		if (values.equals("double")) {
+			return (double) time;
+		}
+		return new Record(VOCAB_VALUE, (double) time)
+				.append(new Record(VOCAB_UNIT, UNIT))
+				.append(new Record(VOCAB_QUALITY, (int) (time % 100)))
+				.append(new Record(VOCAB_STATUS, "ok"));
+	}
+
+	/**
+	 * Writes the tuples to the record store, which encodes the records with their URIs.
+	 */
+	private void putWithUris(List<KvinTuple> tuples) {
+		IdStore ids = store.getIdStore();
+		long context = ids.getId(Kvin.DEFAULT_CONTEXT, IdKind.CONTEXT, true);
+		Map<URI, Long> itemIds = ids.getIds(List.of(items), IdKind.ITEM, true);
+		Map<URI, Long> propertyIds = ids.getIds(List.of(properties), IdKind.PROPERTY, true);
+		ids.flush();
+		store.getRecordStore().put(tuples.stream().map(t -> new KvinRecord(context, itemIds.get(t.item),
+				propertyIds.get(t.property), t.time, t.nanos, t.seqNr, t.value)).toList());
 	}
 
 	@TearDown(Level.Trial)
@@ -114,6 +166,14 @@ public class KvinIcebergPointQueryBenchmark {
 		long end = START + (n % (WINDOWS * VALUES_PER_WINDOW)) * STEP;
 		return consume(store.fetch(items[n % ITEMS], properties[(n / ITEMS) % PROPERTIES], Kvin.DEFAULT_CONTEXT,
 				end, 0, 10, 0, null), blackhole);
+	}
+
+	/** All 1,000 values of one series. */
+	@Benchmark
+	public int seriesScan(Blackhole blackhole) {
+		int n = next();
+		return consume(store.fetch(items[n % ITEMS], properties[(n / ITEMS) % PROPERTIES], Kvin.DEFAULT_CONTEXT,
+				END, START, 0, 0, null), blackhole);
 	}
 
 	private static int consume(IExtendedIterator<KvinTuple> tuples, Blackhole blackhole) {
