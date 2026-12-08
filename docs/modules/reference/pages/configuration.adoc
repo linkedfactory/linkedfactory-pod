@@ -100,37 +100,72 @@ A query that exceeds it fails with `503 QUERY_TIMEOUT`.
 
 == Login
 
+The login is configured in the platform configuration, with terms in the namespace `tag:enilink.net,2026:config/`.
+The shipped configuration uses the prefix `cfg:`, because `config:` already stands for `enilink:config/` of the query timeout:
+
 [source,turtle]
 ----
-@prefix login: <plugin://net.enilink.platform.core/Login/> .
+@prefix cfg: <tag:enilink.net,2026:config/> .
+@prefix opt: <tag:enilink.net,2026:config/option/> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 
-login:
-    login:jaasConfigUrl <jaas.conf> ;
-    login:loginModule [
-        login:jaasConfigName "LinkedFactory-POD" ;
-        rdfs:label "LinkedFactory-POD"
-    ] .
+cfg:login cfg:login.method <#pod> .
+
+<#pod> cfg:login.name "LinkedFactory-POD" ;
+    rdfs:label "LinkedFactory-POD" ;
+    cfg:login.modules ( [ cfg:module.name "enilink" ; opt:mode "standalone" ] ) .
 ----
 
-`login:jaasConfigName` must match an entry in the JAAS file; Pod's `configurations/jaas.conf` defines `LinkedFactory-POD` with eniLINK's `EnilinkLoginModule`.
-Several login methods can be configured; `rdfs:label` is the name shown in the browser.
-Without this configuration, eniLINK uses its own JAAS file and a method named `eniLINK`.
+[cols="1,3",options="header"]
+|===
+|Term |Meaning
+
+|`cfg:login.method`
+|A login method of the browser login. Several methods can be configured; `rdfs:label` is the name shown in the browser.
+
+|`cfg:login.bearer`
+|The entry for bearer tokens, see <<_bearer_tokens>>.
+
+|`cfg:login.name`
+|Name of an entry.
+
+|`cfg:login.modules`
+|The login modules of an entry, as RDF list in call order.
+
+|`cfg:module.name`
+|`enilink` for the local accounts, `oidc` for bearer tokens, or the class of a login module of the JDK, such as `com.sun.security.auth.module.LdapLoginModule`.
+
+|`cfg:module.flag`
+|`required` (default), `requisite`, `sufficient`, or `optional`, as in JAAS.
+
+|`opt:…`
+|Option of the login module, for example `opt:mode`. Values are passed as text.
+|===
+
+The module `enilink` needs `opt:mode "standalone"` to check name and password against the local accounts.
+Without `cfg:login.method`, eniLINK offers a method named `eniLINK` with the local accounts.
+eniLINK's `config/login-examples.ttl` shows further methods, for example with LDAP.
 
 The JVM property `enilink.loginrequired=true` makes the browser interface require a login.
 It does not change model permissions or protect the time-series API.
 
 === Bearer tokens
 
-Requests with the header `Authorization: Bearer <token>` are authenticated with the JAAS entry named by `login:bearerJaasConfigName`:
+Requests with the header `Authorization: Bearer <token>` are authenticated with the entry named by `cfg:login.bearer`:
 
 [source,turtle]
 ----
-login: login:bearerJaasConfigName "Bearer" .
+cfg:login cfg:login.bearer <#bearer> .
+
+<#bearer> cfg:login.name "Bearer" ;
+    cfg:login.modules ( [
+        cfg:module.name "oidc" ;
+        opt:jwksUrl "https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys" ;
+        opt:issuer "https://login.microsoftonline.com/<tenant-id>/v2.0" ;
+        opt:audience "<application ID of Pod>" ] ) .
 ----
 
-Default: `Bearer`.
-If the JAAS file has no entry with this name, Pod ignores bearer tokens.
+Without `cfg:login.bearer`, Pod ignores bearer tokens.
 xref:how-to:accept-oauth-tokens.adoc[] shows a complete setup.
 
 [cols="2,3",options="header"]
@@ -152,10 +187,10 @@ The request does not fall back to `enilink:user:anonymous`.
 A validated token is reused for further requests until it expires, but for at most 5 minutes.
 A role that is withdrawn in the provider therefore takes effect when the user's next token is issued.
 
-The login module `net.enilink.platform.security.oidc.OidcLoginModule` validates access tokens in JWT format from an OpenID Connect provider.
+The login module `oidc` validates access tokens in JWT format from an OpenID Connect provider.
 It checks the signature with the provider's public keys and the claims `iss`, `aud`, `exp`, and `nbf`.
 It accepts RSA and elliptic-curve signatures only, and the token types `JWT` and `at+jwt`.
-Its options:
+Its options, each as `opt:<option>`:
 
 [cols="1,1,3",options="header"]
 |===
@@ -195,7 +230,7 @@ Its options:
 
 |`linkAccounts`
 |`false`
-|`true` links each token user to a Pod account instead of using the user URI above. Requires a second entry for `EnilinkLoginModule` in the same JAAS entry, with `autoRegister=true` and `userPrincipalClass="net.enilink.platform.security.oidc.OidcUserPrincipal"`.
+|`true` links each token user to a Pod account instead of using the user URI above. Requires the module `enilink` after `oidc` in the same entry, with `opt:autoRegister "true"` and `opt:userPrincipalClass "net.enilink.platform.security.oidc.OidcUserPrincipal"`.
 |===
 
 == Bundle configuration
