@@ -5,7 +5,8 @@ import org.apache.commons.io.FileUtils;
 import org.openjdk.jmh.annotations.*;
 import org.openjdk.jmh.runner.Runner;
 import org.openjdk.jmh.runner.RunnerException;
-import org.openjdk.jmh.runner.options.Options;
+import org.openjdk.jmh.runner.options.CommandLineOptionException;
+import org.openjdk.jmh.runner.options.CommandLineOptions;
 import org.openjdk.jmh.runner.options.OptionsBuilder;
 
 import java.io.IOException;
@@ -31,11 +32,18 @@ public class TableFileSetWriteBenchmark {
 	long time;
 	byte[] value = new byte[]{1, 2, 3, 4, 5, 6, 7, 8, 9};
 
-	public static void main(String[] args) throws RunnerException {
-		Options opt = new OptionsBuilder()
-				.include(TableFileSetWriteBenchmark.class.getSimpleName())
-				.build();
-		new Runner(opt).run();
+	/**
+	 * Runs the benchmarks with the usual JMH arguments; without a benchmark pattern, all
+	 * benchmarks of this class.
+	 */
+	public static void main(String[] args) throws RunnerException, CommandLineOptionException {
+		CommandLineOptions cmdOptions = new CommandLineOptions(args);
+		OptionsBuilder builder = new OptionsBuilder();
+		builder.parent(cmdOptions);
+		if (cmdOptions.getIncludes().isEmpty()) {
+			builder.include(TableFileSetWriteBenchmark.class.getSimpleName());
+		}
+		new Runner(builder.build()).run();
 	}
 
 	@Setup(Level.Iteration)

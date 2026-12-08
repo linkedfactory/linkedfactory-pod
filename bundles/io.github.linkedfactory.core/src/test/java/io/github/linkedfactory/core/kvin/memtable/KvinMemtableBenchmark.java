@@ -6,7 +6,8 @@ import org.openjdk.jmh.annotations.*;
 import org.openjdk.jmh.infra.Blackhole;
 import org.openjdk.jmh.runner.Runner;
 import org.openjdk.jmh.runner.RunnerException;
-import org.openjdk.jmh.runner.options.Options;
+import org.openjdk.jmh.runner.options.CommandLineOptionException;
+import org.openjdk.jmh.runner.options.CommandLineOptions;
 import org.openjdk.jmh.runner.options.OptionsBuilder;
 
 import java.io.IOException;
@@ -34,12 +35,21 @@ public class KvinMemtableBenchmark {
 		this.random = new Random();
 	}
 
-	public static void main(String[] args) throws RunnerException {
-		Options opt = new OptionsBuilder()
-				.include(KvinMemtableBenchmark.class.getSimpleName()) // adapt to control which benchmark tests to run
-				.forks(1)
-				.build();
-		new Runner(opt).run();
+	/**
+	 * Runs the benchmarks with the usual JMH arguments; without a benchmark pattern, all
+	 * benchmarks of this class, by default in one fork.
+	 */
+	public static void main(String[] args) throws RunnerException, CommandLineOptionException {
+		CommandLineOptions cmdOptions = new CommandLineOptions(args);
+		OptionsBuilder builder = new OptionsBuilder();
+		builder.parent(cmdOptions);
+		if (cmdOptions.getIncludes().isEmpty()) {
+			builder.include(KvinMemtableBenchmark.class.getSimpleName());
+		}
+		if (!cmdOptions.getForkCount().hasValue()) {
+			builder.forks(1);
+		}
+		new Runner(builder.build()).run();
 	}
 
 	@Setup(Level.Iteration)
