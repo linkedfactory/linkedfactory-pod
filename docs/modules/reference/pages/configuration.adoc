@@ -355,9 +355,12 @@ Do not put credentials in the configuration file; Hadoop's S3A connector also re
 
 KvinIceberg maintains a value table in `iceberg/` and separate URI-ID tables in `iceberg-ids/items/`, `iceberg-ids/properties/`, and `iceberg-ids/contexts/`, with bounded in-memory lookup caches.
 Its Parquet V2 data files have separate typed value columns (enabling encodings such as delta packing) and use ZSTD compression; reads follow Iceberg snapshots and read only the pages that can hold requested values.
+Records, arrays, and URI values are stored in one binary column; the properties of records and the URI values are stored as IDs of the URI-ID tables (`properties` and `items`).
+Values that an earlier version stored with their URIs remain readable.
 KvinIceberg does not open a directory that holds a Parquet archive of an earlier Pod version.
 
 The standalone `IcebergRecordStore` implements `KvinRecordStore` and operates exclusively on numeric `KvinRecord` identifiers, without creating or reading URI-ID tables.
+It stores records, arrays, and URI values with their URIs, and returns values with URI IDs that it receives from `KvinIceberg` as undecoded bytes.
 Null contexts select ID `0`; null properties and the interface's `-1` property sentinel select all properties.
 Latest-value fetches include negative timestamps.
 `IcebergIdStore` implements `IdStore` for all `IdKind` values and can be used without a record store.

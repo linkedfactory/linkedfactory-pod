@@ -7,6 +7,7 @@ import io.github.linkedfactory.core.kvin.ids.IdKind;
 import io.github.linkedfactory.core.kvin.ids.IdStore;
 import io.github.linkedfactory.core.kvin.records.KvinRecord;
 import io.github.linkedfactory.core.kvin.records.KvinRecordStore;
+import io.github.linkedfactory.core.kvin.records.Records;
 import net.enilink.commons.iterator.IExtendedIterator;
 import net.enilink.commons.iterator.NiceIterator;
 import net.enilink.komma.core.URI;
@@ -15,6 +16,9 @@ import org.apache.iceberg.Schema;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.Executors;
@@ -26,6 +30,13 @@ import java.util.function.Function;
  * URI-based KVIN facade composing a numeric record store and a URI-ID store.
  * The location constructors own their components; injected components remain
  * owned by the caller. ID mappings are flushed before records are committed.
+ *
+ * <p>Records, arrays and URIs are passed to the record store in KVIN's binary encoding with
+ * IDs instead of URIs, see {@link Records#encodeWithIds(Object, Map, Map)}, like
+ * {@link io.github.linkedfactory.core.kvin.leveldb.KvinLevelDb} stores them. The properties of
+ * records have IDs of the kind {@link IdKind#PROPERTY}, URI values IDs of the kind
+ * {@link IdKind#ITEM}. Values that a record store returns in the encoding with URIs, for
+ * example values that were stored without IDs, are read as well.</p>
  */
 public class KvinIceberg implements Kvin {
 	private static final Logger log = LoggerFactory.getLogger(KvinIceberg.class);
@@ -133,9 +144,10 @@ public class KvinIceberg implements Kvin {
 					Map<URI, Long> items = idStore.getIds(input.stream().map(t -> t.item).distinct().toList(), IdKind.ITEM, true);
 					Map<URI, Long> contexts = idStore.getIds(input.stream().map(t -> context(t.context)).distinct().toList(), IdKind.CONTEXT, true);
 					Map<URI, Long> properties = idStore.getIds(input.stream().map(t -> t.property).distinct().toList(), IdKind.PROPERTY, true);
+					List<KvinRecord> records = encodeValues(input.stream().map(t -> new KvinRecord(contexts.get(context(t.context)),
+							items.get(t.item), properties.get(t.property), t.time, t.nanos, t.seqNr, t.value)).toList());
 					idStore.flush();
-					batch = input.stream().map(t -> new KvinRecord(contexts.get(context(t.context)), items.get(t.item),
-							properties.get(t.property), t.time, t.nanos, t.seqNr, t.value)).iterator();
+					batch = records.iterator();
 				}
 				return batch.hasNext();
 			}
@@ -198,13 +210,13 @@ public class KvinIceberg implements Kvin {
 					records.add(new SeriesRecords(source,
 							sorted.subList(part * sorted.size() / parts, (part + 1) * sorted.size() / parts)));
 				}
-				iceberg.appendSorted(records.stream().<Iterable<KvinRecord>>map(r -> () -> r).toList());
+				iceberg.appendSorted(records.stream().<Iterable<KvinRecord>>map(r -> () -> encodingValues(r)).toList());
 			} finally {
 				records.forEach(SeriesRecords::close);
 			}
 		} else {
 			try (SeriesRecords records = new SeriesRecords(source, sorted)) {
-				recordStore.put(() -> records);
+				recordStore.put(() -> encodingValues(records));
 			}
 		}
 	}
@@ -221,11 +233,77 @@ public class KvinIceberg implements Kvin {
 		if (parts.isEmpty()) {
 			return;
 		}
+		List<Iterable<KvinRecord>> encoded = parts.stream()
+				.<Iterable<KvinRecord>>map(part -> () -> encodingValues(part.iterator())).toList();
 		if (recordStore instanceof IcebergRecordStore iceberg) {
-			iceberg.appendSorted(parts);
+			iceberg.appendSorted(encoded);
 		} else {
-			parts.forEach(recordStore::put);
+			encoded.forEach(recordStore::put);
 		}
+	}
+
+	/**
+	 * Returns the records with their values encoded with IDs, see
+	 * {@link #encodeValues(List)}. The records are read and encoded in batches, and the IDs
+	 * of each batch are flushed before its records are returned.
+	 */
+	private Iterator<KvinRecord> encodingValues(Iterator<KvinRecord> records) {
+		return new Iterator<>() {
+			Iterator<KvinRecord> batch = Collections.emptyIterator();
+
+			@Override
+			public boolean hasNext() {
+				if (!batch.hasNext() && records.hasNext()) {
+					List<KvinRecord> input = new ArrayList<>(BATCH_SIZE);
+					while (input.size() < BATCH_SIZE && records.hasNext()) {
+						input.add(records.next());
+					}
+					List<KvinRecord> encoded = encodeValues(input);
+					idStore.flush();
+					batch = encoded.iterator();
+				}
+				return batch.hasNext();
+			}
+
+			@Override
+			public KvinRecord next() {
+				if (!hasNext()) {
+					throw new java.util.NoSuchElementException();
+				}
+				return batch.next();
+			}
+		};
+	}
+
+	/**
+	 * Encodes the records, arrays and URIs among the values of the records with IDs, see
+	 * {@link Records#encodeWithIds(Object, Map, Map)}, and returns the records with the
+	 * encoded values. The IDs of a batch are looked up at once; missing IDs are created, but
+	 * not flushed.
+	 */
+	private List<KvinRecord> encodeValues(List<KvinRecord> records) {
+		Set<URI> properties = new HashSet<>();
+		Set<URI> resources = new HashSet<>();
+		boolean found = false;
+		for (KvinRecord record : records) {
+			if (Records.hasUris(record.value())) {
+				Records.collectUris(record.value(), properties, resources);
+				found = true;
+			}
+		}
+		if (!found) {
+			return records;
+		}
+		Map<URI, Long> propertyIds = properties.isEmpty() ? Map.of() : idStore.getIds(properties, IdKind.PROPERTY, true);
+		Map<URI, Long> resourceIds = resources.isEmpty() ? Map.of() : idStore.getIds(resources, IdKind.ITEM, true);
+		List<KvinRecord> result = new ArrayList<>(records.size());
+		for (KvinRecord r : records) {
+			result.add(Records.hasUris(r.value())
+					? new KvinRecord(r.contextId(), r.itemId(), r.propertyId(), r.time(), r.nanos(), r.seqNr(),
+							Records.encodeWithIds(r.value(), propertyIds, resourceIds))
+					: r);
+		}
+		return result;
 	}
 
 	private record Series(long contextId, long itemId, long propertyId, URI context, URI item, URI property) {
@@ -321,6 +399,8 @@ public class KvinIceberg implements Kvin {
 			final int batchSize = properties.isEmpty()
 					? (limit > 0 ? (int) Math.min(limit, READ_BATCH_SIZE) : READ_BATCH_SIZE) : 1;
 			final Deque<KvinRecord> batch = new ArrayDeque<>();
+			// the URIs of the URI values of records, which have IDs of the kind ITEM
+			final Map<Long, URI> resourceUris = new HashMap<>();
 			long lastItemId;
 			long lastPropertyId;
 			URI lastItemUri;
@@ -339,19 +419,26 @@ public class KvinIceberg implements Kvin {
 				try {
 					if (batch.isEmpty()) {
 						Set<Long> missing = new HashSet<>();
+						Set<Long> resources = new HashSet<>();
 						while (batch.size() < batchSize && base.hasNext()) {
 							KvinRecord row = base.next();
 							batch.addLast(row);
-							if (!propertyUris.containsKey(row.propertyId())) {
-								missing.add(row.propertyId());
+							missing.add(row.propertyId());
+							if (row.value() instanceof byte[] bytes && Records.isIdEncoded(bytes)) {
+								Records.collectIds(ByteBuffer.wrap(bytes), missing, resources);
 							}
 						}
 						if (batch.isEmpty()) {
 							close();
 							return false;
 						}
+						missing.removeAll(propertyUris.keySet());
+						resources.removeAll(resourceUris.keySet());
 						if (!missing.isEmpty()) {
 							propertyUris.putAll(idStore.getUris(missing, IdKind.PROPERTY));
+						}
+						if (!resources.isEmpty()) {
+							resourceUris.putAll(idStore.getUris(resources, IdKind.ITEM));
 						}
 					}
 					KvinRecord row = batch.removeFirst();
@@ -366,10 +453,14 @@ public class KvinIceberg implements Kvin {
 						lastItemUri = itemUris.get(row.itemId());
 						lastItemId = row.itemId();
 					}
+					Object value = row.value();
+					if (value instanceof byte[] bytes && Records.isIdEncoded(bytes)) {
+						value = Records.decodeWithIds(ByteBuffer.wrap(bytes), propertyUris::get, resourceUris::get);
+					}
 					next = new KvinTuple(requestedContext, lastItemUri, lastPropertyUri,
-							row.time(), row.nanos(), row.seqNr(), row.value());
+							row.time(), row.nanos(), row.seqNr(), value);
 					return true;
-				} catch (RuntimeException e) {
+				} catch (IOException | RuntimeException e) {
 					try {
 						close();
 					} catch (RuntimeException failure) {
@@ -377,7 +468,7 @@ public class KvinIceberg implements Kvin {
 							e.addSuppressed(failure);
 						}
 					}
-					throw e;
+					throw e instanceof IOException io ? new UncheckedIOException(io) : (RuntimeException) e;
 				}
 			}
 
