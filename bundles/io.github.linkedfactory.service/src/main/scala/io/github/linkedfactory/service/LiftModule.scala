@@ -88,6 +88,7 @@ class LiftModule {
     }
 
     // the value store is registered by KvinManager, possibly only after the boot
+    Data.open()
     shutdownHooks :+= (() => Data.close())
     LiftRules.statelessDispatch.append(new KvinService("kvin" :: Nil, () => Data.kvin))
 
