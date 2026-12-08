@@ -182,7 +182,6 @@ public class HttpFtsSearchService implements FtsSearchService {
 	@Override
 	public void apply(FtsIndexUpdate update) throws FtsIndexUpdateException {
 		TransactionState tx = null;
-		Path payload = null;
 		try {
 			begin();
 			tx = state();
@@ -199,16 +198,16 @@ public class HttpFtsSearchService implements FtsSearchService {
 				throw new IOException("Cannot deliver committed FTS update without " + PROP_ENDPOINT);
 			}
 			ensureOutboxDir();
-			payload = tx.finishPayload();
+			Path directory = outboxDir.toRealPath();
 			if (!tx.isEmpty()) {
-				Path uncertain = outboxDir.resolve(String.format("%020d-%s.uncertain",
-						update.sequence(), update.transactionId()));
-				if (Files.exists(uncertain)) {
-					reconcile(uncertain);
-				}
-				sendPayload(payload, uncertain);
+				TransactionState updateState = tx;
+				withOutboxLock(directory, () -> {
+					updateState.persist(directory, update.transactionId());
+					drainLocked(directory, true);
+				});
+			} else {
+				Files.deleteIfExists(tx.finishPayload());
 			}
-			Files.deleteIfExists(payload);
 			txState.remove();
 		} catch (Exception e) {
 			cleanup(tx);
@@ -311,11 +310,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 			throw new IOException("Cannot recover committed FTS transactions without " + PROP_ENDPOINT);
 		}
 		Path directory = outboxDir.toRealPath();
-		ReentrantLock lock = OUTBOX_LOCKS[Math.floorMod(directory.hashCode(), OUTBOX_LOCKS.length)];
-		lock.lockInterruptibly();
-		try (FileChannel channel = FileChannel.open(directory.resolve(".drain.lock"),
-				StandardOpenOption.CREATE, StandardOpenOption.WRITE);
-				var fileLock = channel.lock()) {
+		withOutboxLock(directory, () -> {
 			boolean directoryChanged = false;
 			List<Path> preparedFiles;
 			try (var files = Files.list(directory)) {
@@ -337,9 +332,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 			if (!endpoint.isEmpty()) {
 				drainLocked(directory);
 			}
-		} finally {
-			lock.unlock();
-		}
+		});
 	}
 
 	@Override
@@ -517,15 +510,21 @@ public class HttpFtsSearchService implements FtsSearchService {
 	private void drainOutbox(TransactionState tx, String transactionId, boolean strict) throws Exception {
 		ensureOutboxDir();
 		Path directory = outboxDir.toRealPath();
+		withOutboxLock(directory, () -> {
+			if (tx != null && !tx.isEmpty()) {
+				tx.persist(directory, transactionId);
+			}
+			drainLocked(directory, strict);
+		});
+	}
+
+	private void withOutboxLock(Path directory, OutboxAction action) throws Exception {
 		ReentrantLock lock = OUTBOX_LOCKS[Math.floorMod(directory.hashCode(), OUTBOX_LOCKS.length)];
 		lock.lockInterruptibly();
 		try (FileChannel channel = FileChannel.open(directory.resolve(".drain.lock"),
 				StandardOpenOption.CREATE, StandardOpenOption.WRITE);
 				var fileLock = channel.lock()) {
-			if (tx != null && !tx.isEmpty()) {
-				tx.persist(directory, transactionId);
-			}
-			drainLocked(directory, strict);
+			action.run();
 		} finally {
 			lock.unlock();
 		}
@@ -601,7 +600,13 @@ public class HttpFtsSearchService implements FtsSearchService {
 					reconcile(uncertain);
 				}
 				sendPayload(payload, uncertain);
+				if (Files.exists(uncertain)) {
+					throw new IOException("Refusing to remove replay progress while an uncertain request remains: "
+							+ uncertain);
+				}
+				Files.deleteIfExists(progressPath(uncertain));
 				Files.deleteIfExists(payload);
+				forceDirectory(directory);
 			} catch (Exception error) {
 				logger.error("Retaining FTS outbox {} and stopping replay ({}={})",
 						payload, PROP_FAIL_ON_ERROR, failOnError, error);
@@ -615,7 +620,14 @@ public class HttpFtsSearchService implements FtsSearchService {
 
 	private void sendPayload(Path payloadFile, Path uncertain) throws Exception {
 		PreparedPayload prepared = new PreparedPayload(payloadFile);
+		Path progressPath = progressPath(uncertain);
+		ObjectNode progress = readProgress(progressPath);
+		long[] operation = {0};
 		prepared.replay(mapper, MAX_BULK_BYTES, chunk -> {
+			long current = operation[0]++;
+			if (current < progress.path("completedOperations").longValue()) {
+				return;
+			}
 			for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
 				ObjectNode fence = newFence("bulk");
 				writeFence(uncertain, fence);
@@ -635,60 +647,115 @@ public class HttpFtsSearchService implements FtsSearchService {
 					throw error;
 				}
 				Files.deleteIfExists(uncertain);
-				validateBulkResponse(responseBody);
+				validateBulkResponse(responseBody, chunk.actions());
+				checkpoint(progressPath, progress, current);
 				return;
 			}
 		}, (clear, contexts) -> {
+			long current = operation[0]++;
+			if (current < progress.path("completedOperations").longValue()) {
+				return;
+			}
 			String query = clear
 					? mapper.writeValueAsString(Map.of("query", Map.of("match_all", Map.of())))
 					: mapper.writeValueAsString(Map.of(
 							"query", Map.of("terms", Map.of(FIELD_CONTEXT, contexts))));
-			deleteAndConfirm(query, uncertain);
+			deleteAndConfirm(query, uncertain, progressPath, progress, "clear:" + current);
+			checkpoint(progressPath, progress, current);
 		});
+		if (progress.path("completedOperations").longValue() != operation[0] || progress.has("taskCompleted")) {
+			throw new IOException("FTS replay progress does not match payload: " + progressPath);
+		}
 	}
 
-	private void deleteAndConfirm(String query, Path uncertain) throws Exception {
+	private static Path progressPath(Path uncertain) {
+		return uncertain.resolveSibling(uncertain.getFileName() + ".progress");
+	}
+
+	private ObjectNode readProgress(Path path) throws IOException {
+		if (!Files.exists(path)) {
+			ObjectNode progress = mapper.createObjectNode();
+			progress.put("version", 1);
+			progress.put("completedOperations", 0);
+			return progress;
+		}
+		JsonNode parsed = mapper.readTree(Files.readString(path));
+		if (!(parsed instanceof ObjectNode progress) || progress.path("version").asInt() != 1
+				|| !progress.path("completedOperations").isIntegralNumber()
+				|| !progress.path("completedOperations").canConvertToLong()
+				|| progress.path("completedOperations").longValue() < 0
+				|| (progress.has("taskCompleted") && (!progress.path("taskCompleted").isTextual()
+						|| !progress.path("taskCompleted").asText().equals(
+								"clear:" + progress.path("completedOperations").longValue())))) {
+			throw new IOException("Invalid FTS replay progress: " + path);
+		}
+		return progress;
+	}
+
+	private void checkpoint(Path path, ObjectNode progress, long operation) throws IOException {
+		progress.put("completedOperations", operation + 1);
+		progress.remove("taskCompleted");
+		writeFence(path, progress);
+	}
+
+	private void validateDeleteResponse(JsonNode deleted) throws IOException {
+		if (!deleted.path("timed_out").isBoolean() || deleted.path("timed_out").asBoolean()
+				|| !deleted.path("failures").isArray() || !deleted.path("failures").isEmpty()) {
+			throw new IOException("Incomplete FTS delete-by-query response: " + deleted);
+		}
+		requireCount(deleted, "total");
+		requireCount(deleted, "deleted");
+		requireCount(deleted, "version_conflicts");
+	}
+
+	private void deleteAndConfirm(String query, Path uncertain, Path progressPath, ObjectNode progress,
+			String operation) throws Exception {
 		for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-			// Bulk acknowledgements do not make recent writes visible to delete-by-query's snapshot.
-			validateShards(readResponse(sendRequestBody(endpoint + indexPath("_refresh"), "",
-					ContentType.APPLICATION_JSON, "while refreshing FTS index")), false);
-			ObjectNode fence = newFence("delete");
-			writeFence(uncertain, fence);
-			try {
-				byte[] bytes = query.getBytes(StandardCharsets.UTF_8);
-				String response = sendRequestStream(
-						endpoint + deleteByQueryPath() + "?conflicts=proceed&refresh=true&wait_for_completion=false",
-						() -> new ByteArrayInputStream(bytes), bytes.length, ContentType.APPLICATION_JSON,
-						"while submitting FTS deletion", fence.path("requestId").asText());
-				JsonNode submitted;
-				try {
-					submitted = readResponse(response);
-				} catch (IOException error) {
-					throw new UncertainRequestException("Invalid Elasticsearch deletion task acknowledgement", error);
-				}
-				if (!submitted.path("task").isTextual() || submitted.path("task").asText().isBlank()) {
-					throw new UncertainRequestException("Elasticsearch did not return a deletion task ID", null);
-				}
-				fence.put("taskId", submitted.path("task").asText());
+			if (!operation.equals(progress.path("taskCompleted").asText())) {
+				// Bulk acknowledgements do not make recent writes visible to delete-by-query's snapshot.
+				validateShards(readResponse(sendRequestBody(endpoint + indexPath("_refresh"), "",
+						ContentType.APPLICATION_JSON, "while refreshing FTS index")), false);
+				ObjectNode fence = newFence("delete");
+				fence.put("operation", operation);
 				writeFence(uncertain, fence);
-			} catch (UncertainRequestException error) {
-				// Discovery can prove acceptance, but an empty task listing cannot prove non-acceptance.
-				discoverTask(uncertain, fence);
-			} catch (Exception error) {
-				if (!fence.has("taskId")) {
-					Files.deleteIfExists(uncertain);
+				try {
+					byte[] bytes = query.getBytes(StandardCharsets.UTF_8);
+					String response = sendRequestStream(
+							endpoint + deleteByQueryPath() + "?conflicts=proceed&refresh=true&wait_for_completion=false",
+							() -> new ByteArrayInputStream(bytes), bytes.length, ContentType.APPLICATION_JSON,
+							"while submitting FTS deletion", fence.path("requestId").asText());
+					JsonNode submitted;
+					try {
+						submitted = readResponse(response);
+					} catch (IOException error) {
+						throw new UncertainRequestException("Invalid Elasticsearch deletion task acknowledgement", error);
+					}
+					if (!submitted.path("task").isTextual() || submitted.path("task").asText().isBlank()) {
+						throw new UncertainRequestException("Elasticsearch did not return a deletion task ID", null);
+					}
+					fence.put("taskId", submitted.path("task").asText());
+					writeFence(uncertain, fence);
+				} catch (UncertainRequestException error) {
+					// Discovery can prove acceptance, but an empty task listing cannot prove non-acceptance.
+					discoverTask(uncertain, fence);
+				} catch (Exception error) {
+					if (!fence.has("taskId")) {
+						Files.deleteIfExists(uncertain);
+					}
+					throw error;
 				}
-				throw error;
+				JsonNode deleted = awaitTask(fence);
+				try {
+					validateDeleteResponse(deleted);
+				} catch (IOException error) {
+					// Termination is proven, but partial work must be retried rather than checkpointed.
+					Files.deleteIfExists(uncertain);
+					throw error;
+				}
+				progress.put("taskCompleted", operation);
+				writeFence(progressPath, progress);
+				Files.deleteIfExists(uncertain);
 			}
-			JsonNode deleted = awaitTask(fence);
-			Files.deleteIfExists(uncertain);
-			if (!deleted.path("timed_out").isBoolean() || deleted.path("timed_out").asBoolean()
-					|| !deleted.path("failures").isArray() || !deleted.path("failures").isEmpty()) {
-				throw new IOException("Incomplete FTS delete-by-query response: " + deleted);
-			}
-			requireCount(deleted, "total");
-			requireCount(deleted, "deleted");
-			requireCount(deleted, "version_conflicts");
 			JsonNode count = readResponse(sendRequestBody(endpoint + indexPath("_count"), query,
 					ContentType.APPLICATION_JSON, "while confirming FTS deletion"));
 			validateShards(count, true);
@@ -696,6 +763,8 @@ public class HttpFtsSearchService implements FtsSearchService {
 			if (remaining == 0) {
 				return;
 			}
+			progress.remove("taskCompleted");
+			writeFence(progressPath, progress);
 			if (attempt == MAX_ATTEMPTS) {
 				throw new IOException("FTS delete-by-query left " + remaining + " matching documents after "
 						+ MAX_ATTEMPTS + " attempts");
@@ -747,10 +816,35 @@ public class HttpFtsSearchService implements FtsSearchService {
 				|| !fence.path("requestId").isTextual() || fence.path("requestId").asText().isBlank()) {
 			throw blocked(path);
 		}
-		if (!fence.hasNonNull("taskId")) {
-			discoverTask(path, fence);
+		if ("delete".equals(fence.path("kind").asText()) && fence.has("operation")) {
+			Path progressPath = progressPath(path);
+			ObjectNode progress = readProgress(progressPath);
+			String operation = "clear:" + progress.path("completedOperations").longValue();
+			if (!operation.equals(fence.path("operation").asText())) {
+				throw new IOException("FTS deletion fence does not match replay progress: " + path);
+			}
+			if (operation.equals(progress.path("taskCompleted").asText())) {
+				Files.delete(path);
+				return;
+			}
+			if (!fence.hasNonNull("taskId")) {
+				discoverTask(path, fence);
+			}
+			JsonNode result = awaitTask(fence);
+			try {
+				validateDeleteResponse(result);
+			} catch (IOException error) {
+				Files.deleteIfExists(path);
+				throw error;
+			}
+			progress.put("taskCompleted", operation);
+			writeFence(progressPath, progress);
+		} else {
+			if (!fence.hasNonNull("taskId")) {
+				discoverTask(path, fence);
+			}
+			awaitTask(fence);
 		}
-		awaitTask(fence);
 		// The old request is finished. Replaying this payload is now safe under the drain lock.
 		Files.delete(path);
 	}
@@ -786,15 +880,15 @@ public class HttpFtsSearchService implements FtsSearchService {
 		if (!taskId.matches("[A-Za-z0-9_-]+:[0-9]+")) {
 			throw new IOException("Invalid persisted Elasticsearch task ID");
 		}
-		long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(requestConfig.getSocketTimeout());
+		long deadline = pollingNanoTime() + TimeUnit.MILLISECONDS.toNanos(requestConfig.getSocketTimeout());
 		while (true) {
-			if (System.nanoTime() >= deadline) {
+			if (pollingNanoTime() >= deadline) {
 				throw new IOException("FTS task " + taskId + " is still running; retained for automatic recovery");
 			}
 			JsonNode task;
 			try {
 				int remaining = (int) Math.max(1,
-						TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+						TimeUnit.NANOSECONDS.toMillis(deadline - pollingNanoTime()));
 				int wait = Math.max(1, Math.min(1_000, remaining / 2));
 				task = getResponse("/_tasks/" + taskId + "?wait_for_completion=true&timeout=" + wait + "ms",
 						deadline);
@@ -815,12 +909,12 @@ public class HttpFtsSearchService implements FtsSearchService {
 				// Even a task error proves termination; replay and delete confirmation handle partial work.
 				return task.path("response");
 			}
-			if (System.nanoTime() >= deadline) {
+			if (pollingNanoTime() >= deadline) {
 				throw new IOException("FTS task " + taskId + " is still running; retained for automatic recovery");
 			}
 			try {
 				TimeUnit.NANOSECONDS.sleep(Math.min(TimeUnit.MILLISECONDS.toNanos(100),
-						Math.max(0, deadline - System.nanoTime())));
+						Math.max(0, deadline - pollingNanoTime())));
 			} catch (InterruptedException error) {
 				Thread.currentThread().interrupt();
 				throw new IOException("Interrupted while awaiting FTS task " + taskId, error);
@@ -829,17 +923,19 @@ public class HttpFtsSearchService implements FtsSearchService {
 	}
 
 	private JsonNode getResponse(String path) throws IOException {
-		return getResponse(path, System.nanoTime()
+		return getResponse(path, pollingNanoTime()
 				+ TimeUnit.MILLISECONDS.toNanos(requestConfig.getSocketTimeout()));
 	}
 
 	private JsonNode getResponse(String path, long deadline) throws IOException {
+		IOException lastFailure = null;
+		HttpRequestException lastHttpFailure = null;
 		for (int attempt = 1; ; attempt++) {
-			long remaining = deadline - System.nanoTime();
-			if (remaining <= 0) {
-				throw new IOException("FTS task polling budget exhausted; retained for automatic recovery");
+			long remaining = deadline - pollingNanoTime();
+			if (remaining < TimeUnit.MILLISECONDS.toNanos(1)) {
+				throw pollingBudgetExhausted(lastFailure, lastHttpFailure);
 			}
-			int timeout = (int) Math.max(1, TimeUnit.NANOSECONDS.toMillis(remaining));
+			int timeout = (int) TimeUnit.NANOSECONDS.toMillis(remaining);
 			try {
 				return getResponseOnce(path, timeout);
 			} catch (IOException error) {
@@ -851,15 +947,41 @@ public class HttpFtsSearchService implements FtsSearchService {
 				if (!retryable) {
 					throw error;
 				}
-				if (!sleepBeforeRetry(attempt, error, deadline)) {
-					throw new IOException("FTS task polling budget exhausted; retained for automatic recovery: "
-							+ error.getMessage(), error);
+				lastFailure = error;
+				if (error instanceof HttpRequestException http) {
+					lastHttpFailure = http;
+				}
+				if (!retryTaskPolling(attempt, error, deadline)) {
+					throw pollingBudgetExhausted(lastFailure, lastHttpFailure);
 				}
 			}
 		}
 	}
 
-	private JsonNode getResponseOnce(String path, int timeout) throws IOException {
+	private IOException pollingBudgetExhausted(IOException lastFailure, HttpRequestException lastHttpFailure) {
+		String message = "FTS task polling budget exhausted; retained for automatic recovery";
+		if (lastFailure != null) {
+			message += ": " + lastFailure.getMessage();
+		}
+		if (lastHttpFailure != null && lastHttpFailure != lastFailure) {
+			message += "; last HTTP failure: " + lastHttpFailure.getMessage();
+		}
+		IOException exhausted = new IOException(message, lastFailure);
+		if (lastHttpFailure != null && lastHttpFailure != lastFailure) {
+			exhausted.addSuppressed(lastHttpFailure);
+		}
+		return exhausted;
+	}
+
+	long pollingNanoTime() {
+		return System.nanoTime();
+	}
+
+	boolean retryTaskPolling(int attempt, IOException error, long deadline) throws IOException {
+		return sleepBeforeRetry(attempt, error, deadline);
+	}
+
+	JsonNode getResponseOnce(String path, int timeout) throws IOException {
 		HttpGet request = new HttpGet(endpoint + path);
 		request.setConfig(RequestConfig.copy(requestConfig).setSocketTimeout(timeout)
 				.setConnectTimeout(Math.min(5_000, timeout)).setConnectionRequestTimeout(Math.min(5_000, timeout)).build());
@@ -940,6 +1062,10 @@ public class HttpFtsSearchService implements FtsSearchService {
 					if (status >= 200 && status < 300) {
 						return responseBody;
 					}
+					if ((status == 500 || status == 503) && requestId != null) {
+						throw new UncertainRequestException("HTTP " + status + " " + action
+								+ "; Elasticsearch may have started processing the request: " + responseBody, null);
+					}
 					if (status == 408 || status == 502 || status == 504) {
 						throw new UncertainRequestException("HTTP " + status + " " + action
 								+ "; Elasticsearch may still be processing the request: " + responseBody, null);
@@ -968,42 +1094,72 @@ public class HttpFtsSearchService implements FtsSearchService {
 		}
 	}
 
-	private void validateBulkResponse(String responseBody) throws IOException {
+	private void validateBulkResponse(String responseBody, List<BulkAction> expectedActions) throws IOException {
 		if (responseBody == null || responseBody.isBlank()) {
-			return;
+			throw new IOException("Invalid Elasticsearch bulk response: empty response body");
 		}
-		JsonNode root = mapper.readTree(responseBody);
+		JsonNode root;
+		try {
+			root = mapper.readTree(responseBody);
+		} catch (IOException error) {
+			throw new IOException("Invalid Elasticsearch bulk response: malformed JSON", error);
+		}
+		if (!root.isObject()) {
+			throw new IOException("Invalid Elasticsearch bulk response: expected an object");
+		}
+		JsonNode errors = root.path("errors");
+		if (!errors.isBoolean()) {
+			throw new IOException("Invalid Elasticsearch bulk response: errors must be a boolean");
+		}
 		JsonNode items = root.path("items");
-		if (!root.path("errors").asBoolean(false)) {
-			return;
-		}
-		if (!items.isArray()) {
-			throw new IOException("HTTP 500 while sending FTS updates: Elasticsearch bulk response reported errors.");
+		if (!items.isArray() || items.size() != expectedActions.size()) {
+			throw new IOException("Invalid Elasticsearch bulk response: expected " + expectedActions.size()
+					+ " items but received " + (items.isArray() ? items.size() : "no items array"));
 		}
 		List<String> failures = new ArrayList<>();
-		for (JsonNode item : items) {
-			if (!item.isObject()) {
+		boolean hasFailedStatus = false;
+		for (int index = 0; index < items.size(); index++) {
+			JsonNode item = items.get(index);
+			if (!item.isObject() || item.size() != 1) {
+				throw new IOException("Invalid Elasticsearch bulk response: each item must contain exactly one operation");
+			}
+			String operation = item.fieldNames().next();
+			BulkAction expected = expectedActions.get(index);
+			if (!expected.operation().equals(operation)) {
+				throw new IOException("Invalid Elasticsearch bulk response: operation at item " + index
+						+ " was " + operation + ", expected " + expected.operation());
+			}
+			JsonNode detail = item.path(operation);
+			if (!detail.isObject() || !detail.path("status").isIntegralNumber()
+					|| !detail.path("status").canConvertToInt()
+					|| !detail.path("_id").isTextual() || detail.path("_id").asText().isBlank()) {
+				throw new IOException("Invalid Elasticsearch bulk response: operation result must contain a non-empty ID "
+						+ "and an integer status");
+			}
+			String id = detail.path("_id").asText();
+			if (!expected.id().equals(id)) {
+				throw new IOException("Invalid Elasticsearch bulk response: ID at item " + index
+						+ " was " + id + ", expected " + expected.id());
+			}
+			int status = detail.path("status").intValue();
+			if (status < 100 || status > 599) {
+				throw new IOException("Invalid Elasticsearch bulk response: invalid operation status " + status);
+			}
+			if (status >= 200 && status < 300) {
 				continue;
 			}
-			var operations = item.properties();
-			for (Map.Entry<String, JsonNode> operation : operations) {
-				JsonNode detail = operation.getValue();
-				int status = detail.path("status").asInt();
-				if (status < 300) {
-					continue;
-				}
-				JsonNode error = detail.path("error");
-				if ("delete".equals(operation.getKey()) && status == 404
-						&& "not_found".equals(detail.path("result").asText())
-						&& (error.isMissingNode() || error.isNull())) {
-					continue;
-				}
-				String id = detail.path("_id").asText("");
-				String reason = error.isMissingNode() || error.isNull() ? detail.toString() : error.toString();
-				failures.add("HTTP " + status + " bulk " + operation.getKey()
-						+ (id.isEmpty() ? "" : " for " + id)
-						+ ": " + reason);
+			hasFailedStatus = true;
+			JsonNode error = detail.path("error");
+			if ("delete".equals(operation) && status == 404
+					&& "not_found".equals(detail.path("result").asText())
+					&& (error.isMissingNode() || error.isNull())) {
+				continue;
 			}
+			String reason = error.isMissingNode() || error.isNull() ? detail.toString() : error.toString();
+			failures.add("HTTP " + status + " bulk " + operation + " for " + id + ": " + reason);
+		}
+		if (errors.booleanValue() != hasFailedStatus) {
+			throw new IOException("Invalid Elasticsearch bulk response: errors flag does not match operation statuses");
 		}
 		if (!failures.isEmpty()) {
 			throw new IOException(String.join("; ", failures));
@@ -1075,18 +1231,23 @@ public class HttpFtsSearchService implements FtsSearchService {
 		InputStream openStream() throws IOException;
 	}
 
+	@FunctionalInterface
+	private interface OutboxAction {
+		void run() throws Exception;
+	}
+
 	private static final class UncertainRequestException extends IOException {
 		private UncertainRequestException(String message, IOException cause) {
 			super(message, cause);
 		}
 	}
 
-	private static final class HttpRequestException extends IOException {
+	static final class HttpRequestException extends IOException {
 		private final int status;
 		private JsonNode responseBody;
 		private long retryAfterMillis;
 
-		private HttpRequestException(int status, String message) {
+		HttpRequestException(int status, String message) {
 			super(message);
 			this.status = status;
 		}
@@ -1419,7 +1580,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 				} else {
 					parser.skipChildren();
 				}
-				builder.appendDocument(operation + ":" + id, lines);
+				builder.appendDocument(operation, id, lines);
 			}
 		}
 
@@ -1450,10 +1611,13 @@ public class HttpFtsSearchService implements FtsSearchService {
 		void clear(boolean all, List<String> contexts) throws Exception;
 	}
 
+	private record BulkAction(String operation, String id) {
+	}
+
 	private static final class BulkChunkBuilder {
 		private final int maxBytes;
 		private final BulkSender sender;
-		private final Map<String, List<byte[]>> documents = new LinkedHashMap<>();
+		private final Map<BulkAction, List<byte[]>> documents = new LinkedHashMap<>();
 		private long size;
 
 		private BulkChunkBuilder(int maxBytes, BulkSender sender) {
@@ -1461,12 +1625,13 @@ public class HttpFtsSearchService implements FtsSearchService {
 			this.sender = sender;
 		}
 
-		void appendDocument(String key, List<byte[]> documentLines) throws Exception {
+		void appendDocument(String operation, String id, List<byte[]> documentLines) throws Exception {
 			long documentSize = 0L;
 			for (byte[] line : documentLines) {
 				documentSize += line.length;
 			}
-			List<byte[]> previous = documents.remove(key);
+			BulkAction action = new BulkAction(operation, id);
+			List<byte[]> previous = documents.remove(action);
 			if (previous != null) {
 				for (byte[] line : previous) {
 					size -= line.length;
@@ -1475,7 +1640,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 			if (size > 0 && size + documentSize > maxBytes) {
 				finish();
 			}
-			documents.put(key, documentLines);
+			documents.put(action, documentLines);
 			size += documentSize;
 		}
 
@@ -1483,14 +1648,14 @@ public class HttpFtsSearchService implements FtsSearchService {
 			if (!documents.isEmpty()) {
 				List<byte[]> lines = new ArrayList<>();
 				documents.values().forEach(lines::addAll);
-				sender.send(new BulkRequest(lines, size));
+				sender.send(new BulkRequest(lines, size, List.copyOf(documents.keySet())));
 				documents.clear();
 				size = 0L;
 			}
 		}
 	}
 
-	private record BulkRequest(List<byte[]> lines, long length) implements InputStreamSource {
+	private record BulkRequest(List<byte[]> lines, long length, List<BulkAction> actions) implements InputStreamSource {
 		@Override
 		public InputStream openStream() {
 			List<InputStream> streams = new ArrayList<>(lines.size());

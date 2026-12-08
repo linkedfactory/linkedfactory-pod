@@ -6,6 +6,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.github.linkedfactory.core.rdf4j.fts.FtsIndexOperation;
 import io.github.linkedfactory.core.rdf4j.fts.FtsIndexUpdate;
+import io.github.linkedfactory.core.rdf4j.fts.FtsIndexUpdateException;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.junit.After;
@@ -15,6 +16,7 @@ import org.junit.Test;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,13 +34,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static org.junit.Assert.assertEquals;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
+import static org.junit.Assert.*;
 
 public class HttpFtsSearchServiceTest {
-	private static final String BULK_SUCCESS_RESPONSE = "{\"errors\":false,\"items\":[]}";
 	private static final String DELETE_SUCCESS_RESPONSE =
 			"{\"timed_out\":false,\"total\":1,\"deleted\":1,\"version_conflicts\":0,\"failures\":[]}";
 	private static final String SHARDS = "\"_shards\":{\"total\":1,\"successful\":1,\"failed\":0}";
@@ -50,7 +48,8 @@ public class HttpFtsSearchServiceTest {
 	private List<String> bodies;
 	private AtomicInteger requests;
 	private volatile int responseCode = 200;
-	private volatile String responseBody = BULK_SUCCESS_RESPONSE;
+	private volatile String responseBody;
+	private volatile BulkResponseFactory bulkResponseFactory;
 	private volatile String deleteResponse = DELETE_SUCCESS_RESPONSE;
 	private volatile String refreshResponse = "{" + SHARDS + "}";
 	private volatile String countResponse = "{\"count\":0," + SHARDS + "}";
@@ -69,6 +68,8 @@ public class HttpFtsSearchServiceTest {
 	private volatile CountDownLatch twoRequestsEntered;
 	private volatile String deleteSubmission = "{\"task\":\"node:1\"}";
 	private volatile int deleteStatus = 200;
+	private volatile String deleteOpaqueId;
+	private volatile boolean taskDiscoveryMatchesSubmission;
 	private volatile String taskReply;
 	private volatile int taskStatus = 200;
 	private volatile int taskListingStatus = 200;
@@ -81,6 +82,7 @@ public class HttpFtsSearchServiceTest {
 	private volatile boolean captureBodies = true;
 	private AtomicLong receivedLines = new AtomicLong();
 	private AtomicInteger maxBodyBytes = new AtomicInteger();
+	private volatile long taskDelayMillis;
 
 	@Before
 	public void setUp() throws IOException {
@@ -174,6 +176,117 @@ public class HttpFtsSearchServiceTest {
 		assertEquals(1, requests.get());
 		assertTrue(body.get().contains("urn:s"));
 		assertEquals(0, pendingCount(scratchDirectory));
+		try (var files = Files.list(scratchDirectory)) {
+			assertFalse(files.anyMatch(path -> path.toString().endsWith(".progress")
+					|| path.toString().endsWith(".uncertain")));
+		}
+	}
+
+	@Test
+	public void applyRetainsProgressWhenLaterOperationHasUncertainOutcome() throws Exception {
+		Path outboxDir = newOutbox();
+		deleteStatus = 503;
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		Statement statement = vf.createStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"),
+				vf.createLiteral("before-clear"));
+		try {
+			try {
+				service.apply(new FtsIndexUpdate("uncertain-apply", 1, List.of(
+						new FtsIndexOperation.Statements(Set.of(statement), Set.of()),
+						new FtsIndexOperation.ClearContexts(List.of(vf.createIRI("urn:ctx"))))));
+				fail("Expected uncertain delete request to block apply");
+			} catch (FtsIndexUpdateException expected) {
+				assertTrue(expected.getCause().getMessage().contains("FTS outbox blocked"));
+			}
+			assertEquals(1, pendingCount(outboxDir));
+			assertTrue(Files.exists(progressMarker(outboxDir)));
+			assertTrue(Files.exists(marker(outboxDir)));
+			assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	@Test
+	public void applySerializesWithCommitOnSharedOutbox() throws Exception {
+		Path outboxDir = newOutbox();
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		requestEntered = new CountDownLatch(1);
+		twoRequestsEntered = new CountDownLatch(2);
+		releaseRequest = new CountDownLatch(1);
+		ExecutorService commits = Executors.newFixedThreadPool(2);
+		Statement applied = vf.createStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"),
+				vf.createLiteral("apply-first"));
+		try {
+			Future<?> apply = commits.submit(() -> {
+				try {
+					service.apply(new FtsIndexUpdate("apply-first", 1,
+							List.of(new FtsIndexOperation.Statements(Set.of(applied), Set.of()))));
+				} catch (Exception error) {
+					throw new RuntimeException(error);
+				}
+			});
+			assertTrue(requestEntered.await(5, TimeUnit.SECONDS));
+			Future<?> commit = commits.submit(() -> commitStatement(service, "commit-second"));
+			assertFalse(twoRequestsEntered.await(250, TimeUnit.MILLISECONDS));
+			assertFalse(commit.isDone());
+			releaseRequest.countDown();
+			apply.get(5, TimeUnit.SECONDS);
+			commit.get(5, TimeUnit.SECONDS);
+			assertEquals(2, requests.get());
+			assertEquals(1, maxActiveRequests.get());
+			assertTrue(bodies.get(0).contains("apply-first"));
+			assertTrue(bodies.get(1).contains("commit-second"));
+			assertEquals(0, pendingCount(outboxDir));
+			try (var files = Files.list(outboxDir)) {
+				assertFalse(files.anyMatch(path -> path.toString().endsWith(".progress")
+						|| path.toString().endsWith(".uncertain")));
+			}
+		} finally {
+			releaseRequest.countDown();
+			commits.shutdownNow();
+			service.shutdown();
+		}
+	}
+
+	@Test
+	public void applySerializesWithRecoveryOnSharedOutbox() throws Exception {
+		Path outboxDir = newOutbox();
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		requestEntered = new CountDownLatch(1);
+		releaseRequest = new CountDownLatch(1);
+		ExecutorService operations = Executors.newFixedThreadPool(2);
+		Statement applied = vf.createStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"),
+				vf.createLiteral("apply-before-recovery"));
+		try {
+			Future<?> apply = operations.submit(() -> {
+				try {
+					service.apply(new FtsIndexUpdate("apply-before-recovery", 1,
+							List.of(new FtsIndexOperation.Statements(Set.of(applied), Set.of()))));
+				} catch (Exception error) {
+					throw new RuntimeException(error);
+				}
+			});
+			assertTrue(requestEntered.await(5, TimeUnit.SECONDS));
+			CountDownLatch recoveryStarted = new CountDownLatch(1);
+			Future<?> recovery = operations.submit(() -> {
+				recoveryStarted.countDown();
+				service.recoverCommittedTransactions(Set.of());
+				return null;
+			});
+			assertTrue(recoveryStarted.await(5, TimeUnit.SECONDS));
+			Thread.sleep(100);
+			assertFalse(recovery.isDone());
+			releaseRequest.countDown();
+			apply.get(5, TimeUnit.SECONDS);
+			recovery.get(5, TimeUnit.SECONDS);
+			assertEquals(1, requests.get());
+			assertEquals(0, pendingCount(outboxDir));
+		} finally {
+			releaseRequest.countDown();
+			operations.shutdownNow();
+			service.shutdown();
+		}
 	}
 
 	@Test
@@ -351,7 +464,7 @@ public class HttpFtsSearchServiceTest {
 				HttpFtsSearchService.PROP_FAIL_ON_ERROR, "true",
 				HttpFtsSearchService.PROP_OUTBOX_DIR, newOutbox().toString()
 		));
-		responseCode = 500;
+		responseCode = 400;
 
 		service.begin();
 		service.addRemoveStatements(Set.of(vf.createStatement(
@@ -362,7 +475,7 @@ public class HttpFtsSearchServiceTest {
 			service.commit();
 			fail("Expected exception on HTTP error with failOnError=true");
 		} catch (IOException expected) {
-			assertTrue(expected.getMessage().contains("HTTP 500"));
+			assertTrue(expected.getMessage().contains("HTTP 400"));
 		} finally {
 			service.shutdown();
 		}
@@ -372,7 +485,7 @@ public class HttpFtsSearchServiceTest {
 	public void failOnErrorCanBeDisabled() throws Exception {
 		Path outboxDir = newOutbox();
 		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", false, outboxDir.toString());
-		responseCode = 500;
+		responseCode = 400;
 
 		service.begin();
 		service.addRemoveStatements(Set.of(vf.createStatement(
@@ -382,7 +495,7 @@ public class HttpFtsSearchServiceTest {
 		service.commit();
 		service.shutdown();
 
-		assertEquals(3, requests.get());
+		assertEquals(1, requests.get());
 		assertEquals(1, pendingCount(outboxDir));
 	}
 
@@ -391,7 +504,7 @@ public class HttpFtsSearchServiceTest {
 		Path outboxDir = newOutbox();
 		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
 
-		responseCode = 500;
+		responseCode = 400;
 		service.begin();
 		service.addRemoveStatements(Set.of(vf.createStatement(
 				vf.createIRI("urn:s"),
@@ -401,15 +514,15 @@ public class HttpFtsSearchServiceTest {
 			service.commit();
 			fail("Expected initial failure");
 		} catch (IOException expected) {
-			assertTrue(expected.getMessage().contains("HTTP 500"));
+			assertTrue(expected.getMessage().contains("HTTP 400"));
 		}
 
 		responseCode = 200;
-		responseBody = BULK_SUCCESS_RESPONSE;
+		responseBody = null;
 		service.commit();
 		service.shutdown();
 
-		assertEquals(4, requests.get());
+		assertEquals(2, requests.get());
 		assertEquals(0, pendingCount(outboxDir));
 	}
 
@@ -553,7 +666,7 @@ public class HttpFtsSearchServiceTest {
 	public void deleteNotFoundIsAnIdempotentReplaySuccess() throws Exception {
 		Path outboxDir = newOutbox();
 		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
-		responseBody = "{\"errors\":true,\"items\":[{\"delete\":{\"status\":404,\"result\":\"not_found\"}}]}";
+		bulkResponseFactory = this::deleteNotFoundBulkResponse;
 		service.begin();
 		service.addRemoveStatements(Set.of(), Set.of(vf.createStatement(vf.createIRI("urn:s"),
 				vf.createIRI("urn:p"), vf.createLiteral("x"))));
@@ -564,7 +677,56 @@ public class HttpFtsSearchServiceTest {
 	}
 
 	@Test
-	public void failedHeadStopsReplayWithoutLosingLaterUpdates() throws Exception {
+	public void deleteSubmissionServerErrorsDiscoverAcceptedTaskWithoutResubmitting() throws Exception {
+		for (int status : List.of(500, 503)) {
+			Path outboxDir = newOutbox();
+			deleteStatus = status;
+			taskDiscoveryMatchesSubmission = true;
+			HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+			try {
+				service.begin();
+				service.clear();
+				service.commit();
+				assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
+				assertEquals(1, countRequests.get());
+				assertEquals(2, taskRequests.get());
+				assertEquals(0, pendingCount(outboxDir));
+				try (var files = Files.list(outboxDir)) {
+					assertFalse(files.anyMatch(path -> path.toString().endsWith(".uncertain")));
+				}
+			} finally {
+				service.shutdown();
+			}
+			paths.clear();
+			requests.set(0);
+			countRequests.set(0);
+			taskRequests.set(0);
+			taskRequestTimes.clear();
+		}
+	}
+
+	@Test
+	public void deleteSubmissionServerErrorsWithUnknownTaskRetainFenceWithoutResubmit() throws Exception {
+		Path outboxDir = newOutbox();
+		deleteStatus = 503;
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", false, outboxDir.toString());
+		try {
+			service.begin();
+			service.clear();
+			service.commit();
+			assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
+			Path fence = marker(outboxDir);
+			service.commit();
+			assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
+			assertTrue(Files.exists(fence));
+			assertEquals(1, pendingCount(outboxDir));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	@Test
+	public void uncertainBulkResponseBlocksReplayAndLaterUpdates() throws Exception {
 		Path outboxDir = newOutbox();
 		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", false, outboxDir.toString());
 		responseCode = 500;
@@ -574,29 +736,131 @@ public class HttpFtsSearchServiceTest {
 		service.begin();
 		addStatement(service, "second");
 		service.commit();
-		assertEquals(6, requests.get());
+		assertEquals(1, requests.get());
 		assertEquals(2, pendingCount(outboxDir));
+		assertTrue(Files.exists(marker(outboxDir)));
 
 		responseCode = 200;
 		service.commit();
 		service.shutdown();
-		assertEquals(8, requests.get());
-		assertTrue(bodies.get(6).contains("\"value\":\"first\""));
-		assertTrue(bodies.get(7).contains("\"value\":\"second\""));
-		assertEquals(0, pendingCount(outboxDir));
+		assertEquals(1, requests.get());
+		assertEquals(2, pendingCount(outboxDir));
 	}
 
 	@Test
 	public void bulkItemFailureHonorsFailOnErrorAndStopsQueue() throws Exception {
 		Path outboxDir = newOutbox();
 		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", false, outboxDir.toString());
-		responseBody = "{\"errors\":true,\"items\":[{\"index\":{\"status\":400,\"error\":{\"type\":\"bad_mapping\"}}}]}";
+		bulkResponseFactory = this::bulkFailureResponse;
 		service.begin();
 		addStatement(service, "first");
 		service.commit();
 		assertEquals(1, requests.get());
 		assertEquals(1, pendingCount(outboxDir));
 		service.shutdown();
+	}
+
+	@Test
+	public void malformedOrIncompleteBulkResponsesDoNotAdvanceOutbox() throws Exception {
+		for (String invalidResponse : List.of(
+				"",
+				"not-json",
+				"[]",
+				"{}",
+				"{\"errors\":false}",
+				"{\"errors\":false,\"items\":[]}",
+				"{\"errors\":false,\"items\":[{\"index\":{}}]}",
+				"{\"errors\":false,\"items\":[{\"index\":{\"_id\":\"id\",\"status\":\"201\"}}]}",
+				"{\"errors\":false,\"items\":[{\"index\":{\"status\":201}}]}",
+				"{\"errors\":false,\"items\":[{\"index\":{\"_id\":\"id\",\"status\":400}}]}",
+				"{\"errors\":false,\"items\":[{\"index\":{\"_id\":\"id\",\"status\":201},"
+						+ "\"delete\":{\"_id\":\"id\",\"status\":200}}]}",
+				"{\"errors\":false,\"items\":[{\"index\":{\"_id\":\"id\",\"status\":201}},{"
+						+ "\"index\":{\"_id\":\"other\",\"status\":201}}]}")) {
+			Path outboxDir = newOutbox();
+			responseBody = invalidResponse;
+			HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+			try {
+				service.begin();
+				addStatement(service, "invalid-response");
+				try {
+					service.commit();
+					fail("Expected malformed bulk response to fail: " + invalidResponse);
+				} catch (IOException expected) {
+					assertTrue(expected.getMessage().contains("Invalid Elasticsearch bulk response")
+							|| expected.getMessage().contains("HTTP 400 bulk"));
+				}
+				assertEquals(1, pendingCount(outboxDir));
+				try (var files = Files.list(outboxDir)) {
+					assertFalse(files.anyMatch(path -> path.toString().endsWith(".progress")));
+				}
+				assertEquals(1, Collections.frequency(paths, "/_bulk"));
+			} finally {
+				service.shutdown();
+			}
+			paths.clear();
+			requests.set(0);
+		}
+	}
+
+	@Test
+	public void bulkResponseRejectsWrongOperationForMatchingDocumentId() throws Exception {
+		Path outboxDir = newOutbox();
+		bulkResponseFactory = requestBody -> bulkResponseFor(requestBody, false, true);
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		try {
+			service.begin();
+			addStatement(service, "wrong-operation");
+			try {
+				service.commit();
+				fail("Expected wrong bulk operation to be rejected");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage().contains("operation at item 0"));
+			}
+			assertEquals(1, pendingCount(outboxDir));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	@Test
+	public void bulkResponseRejectsItemsReturnedOutOfOrder() throws Exception {
+		Path outboxDir = newOutbox();
+		bulkResponseFactory = requestBody -> bulkResponseFor(requestBody, true, false);
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		Statement added = vf.createStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"),
+				vf.createLiteral("added"));
+		Statement removed = vf.createStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"),
+				vf.createLiteral("removed"));
+		try {
+			service.begin();
+			service.addRemoveStatements(Set.of(added), Set.of(removed));
+			try {
+				service.commit();
+				fail("Expected out-of-order bulk items to be rejected");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage().contains("operation at item 0"));
+			}
+			assertEquals(1, pendingCount(outboxDir));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	@Test
+	public void bulkResponseAcceptsValidMixedIndexAndDeleteItemsInOrder() throws Exception {
+		Path outboxDir = newOutbox();
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		Statement added = vf.createStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"),
+				vf.createLiteral("added"));
+		Statement removed = vf.createStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"),
+				vf.createLiteral("removed"));
+		service.begin();
+		service.addRemoveStatements(Set.of(added), Set.of(removed));
+		service.commit();
+		service.shutdown();
+		assertEquals(1, requests.get());
+		assertEquals(0, pendingCount(outboxDir));
 	}
 
 	@Test
@@ -719,7 +983,7 @@ public class HttpFtsSearchServiceTest {
 		second.shutdown();
 		assertEquals(0, pendingCount(outboxDir));
 		assertFalse(Files.exists(marker));
-		assertEquals(List.of("/_refresh", "/_delete_by_query", "/_refresh", "/_delete_by_query",
+		assertEquals(List.of("/_refresh", "/_delete_by_query",
 				"/_count", "/_bulk", "/_bulk"), paths);
 		assertTrue(bodies.get(bodies.size() - 2).contains("first"));
 		assertTrue(bodies.get(bodies.size() - 1).contains("second"));
@@ -848,32 +1112,196 @@ public class HttpFtsSearchServiceTest {
 	@Test
 	public void repeatedTaskBackpressureExhaustsBudgetAndRetainsOriginalTask() throws Exception {
 		Path outboxDir = newOutbox();
-		taskStatus = 429;
-		taskReply = "{\"error\":{\"type\":\"circuit_breaking_exception\",\"reason\":\"task result too large\"}}";
-		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true,
-				outboxDir.toString(), 350);
+		ScriptedPollingService service = new ScriptedPollingService(outboxDir, PollingFailure.DEADLINE);
 		try {
 			service.begin();
 			service.clear();
 			addStatement(service, "after-clear");
 			for (int commit = 0; commit < 2; commit++) {
-				long start = System.nanoTime();
 				try {
 					service.commit();
 					fail("Expected bounded polling failure");
 				} catch (IOException expected) {
-					assertTrue(expected.getMessage().contains("polling budget exhausted"));
-					assertTrue(expected.getMessage().contains("HTTP 429"));
-					assertTrue(expected.getMessage().contains("circuit_breaking_exception"));
+					String message = expected.getMessage();
+
+					assertNotNull("Exception message must not be null", message);
+
+					assertTrue(
+							"Expected polling budget exhaustion, got: " + message,
+							message.contains("polling budget exhausted")
+					);
+
+					assertTrue(
+							"Expected HTTP 429 in exception, got: " + message,
+							message.contains("HTTP 429")
+					);
+
+					assertTrue(
+							"Expected circuit_breaking_exception, got: " + message,
+							message.contains("circuit_breaking_exception")
+					);
 				}
-				assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 2_000);
+				assertEquals(TimeUnit.MILLISECONDS.toNanos(2_000L * (commit + 1)), service.now);
 				assertEquals("node:1", mapper.readTree(Files.readString(marker(outboxDir))).path("taskId").asText());
 			}
-			assertTrue(taskRequests.get() >= 4);
-			assertTrue(taskRequests.get() <= 6);
+			assertEquals(6, service.polls);
 			assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
 			assertFalse(paths.contains("/_bulk"));
 			assertEquals(1, pendingCount(outboxDir));
+			Path fence = marker(outboxDir);
+			service.recovered = true;
+			service.commit();
+			assertEquals(0, pendingCount(outboxDir));
+			assertFalse(Files.exists(fence));
+			assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	@Test
+	public void pollingRetainsBackpressureWhenLessThanOneMillisecondRemains() throws Exception {
+		assertScriptedPollingFailure(PollingFailure.SUB_MILLISECOND, false, true);
+	}
+
+	@Test
+	public void pollingRetainsBackpressureWhenRetrySleepExhaustsBudget() throws Exception {
+		assertScriptedPollingFailure(PollingFailure.RETRY_SLEEP, false, true);
+	}
+
+	@Test
+	public void pollingRetainsBackpressureAlongsideLaterSocketTimeout() throws Exception {
+		assertScriptedPollingFailure(PollingFailure.SOCKET_TIMEOUT, true, true);
+	}
+
+	@Test
+	public void pollingTimeoutDoesNotInventAnHttpFailure() throws Exception {
+		assertScriptedPollingFailure(PollingFailure.TIMEOUT_ONLY, true, false);
+	}
+
+	private void assertScriptedPollingFailure(PollingFailure failure, boolean timeout, boolean http)
+			throws Exception {
+		Path outboxDir = newOutbox();
+		ScriptedPollingService service = new ScriptedPollingService(outboxDir, failure);
+		try {
+			service.begin();
+			service.clear();
+			addStatement(service, "after-clear");
+			try {
+				service.commit();
+				fail("Expected polling budget exhaustion");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage().contains("polling budget exhausted"));
+				assertEquals(http, expected.getMessage().contains("HTTP 429"));
+				assertEquals(http, expected.getMessage().contains("circuit_breaking_exception"));
+				if (timeout) {
+					assertTrue(expected.getCause() instanceof SocketTimeoutException);
+					assertTrue(expected.getMessage().contains("Read timed out"));
+					assertEquals(http ? 1 : 0, expected.getSuppressed().length);
+				} else {
+					assertTrue(expected.getCause() instanceof HttpFtsSearchService.HttpRequestException);
+				}
+			}
+			Path fence = marker(outboxDir);
+			assertEquals("node:1", mapper.readTree(Files.readString(fence)).path("taskId").asText());
+			assertEquals(1, pendingCount(outboxDir));
+			assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
+			assertFalse(paths.contains("/_bulk"));
+			service.recovered = true;
+			service.commit();
+			assertFalse(Files.exists(fence));
+			assertEquals(0, pendingCount(outboxDir));
+			assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	private enum PollingFailure {
+		DEADLINE, SUB_MILLISECOND, RETRY_SLEEP, SOCKET_TIMEOUT, TIMEOUT_ONLY
+	}
+
+	private final class ScriptedPollingService extends HttpFtsSearchService {
+		private final PollingFailure failure;
+		private long now;
+		private int polls;
+		private boolean recovered;
+
+		private ScriptedPollingService(Path outboxDir, PollingFailure failure) {
+			super(endpoint(), "/_bulk", true, outboxDir.toString(), 2_000);
+			this.failure = failure;
+		}
+
+		@Override
+		long pollingNanoTime() {
+			return now;
+		}
+
+		@Override
+		JsonNode getResponseOnce(String path, int timeout) throws IOException {
+			assertTrue(path.startsWith("/_tasks/node:1?"));
+			assertTrue(timeout > 0 && timeout <= 2_000);
+			polls++;
+			if (recovered) {
+				return mapper.readTree("{\"completed\":true,\"response\":" + DELETE_SUCCESS_RESPONSE + "}");
+			}
+			if (failure == PollingFailure.TIMEOUT_ONLY
+					|| (failure == PollingFailure.SOCKET_TIMEOUT && polls > 1)) {
+				now += TimeUnit.MILLISECONDS.toNanos(timeout);
+				throw new SocketTimeoutException("Read timed out");
+			}
+			throw new HttpRequestException(429,
+					"HTTP 429 while checking FTS task: {\"error\":{\"type\":\"circuit_breaking_exception\"}}");
+		}
+
+		@Override
+		boolean retryTaskPolling(int attempt, IOException error, long deadline) {
+			if (error instanceof SocketTimeoutException || failure == PollingFailure.RETRY_SLEEP) {
+				now = deadline;
+				return false;
+			}
+			if (failure == PollingFailure.SUB_MILLISECOND) {
+				now = deadline - 500_000;
+			} else if (failure == PollingFailure.DEADLINE && attempt == 3) {
+				now = deadline;
+			} else {
+				now += TimeUnit.MILLISECONDS.toNanos(100);
+			}
+			return true;
+		}
+	}
+
+	@Test
+	public void delayedTaskEndpointTimesOutAndRetainsOriginalTaskForRecovery() throws Exception {
+		Path outboxDir = newOutbox();
+		taskReply = "{\"completed\":false}";
+		taskDelayMillis = 500;
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true,
+				outboxDir.toString(), 150);
+		try {
+			service.begin();
+			service.clear();
+			long start = System.nanoTime();
+			try {
+				service.commit();
+				fail("Expected bounded task polling timeout");
+			} catch (IOException expected) {
+				String message = expected.getMessage();
+				assertNotNull(message);
+				assertTrue(message.contains("polling budget exhausted"));
+				String lowerMessage = message.toLowerCase();
+				assertTrue(lowerMessage.contains("timeout") || lowerMessage.contains("timed out"));
+			}
+			assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) < 2_000);
+			JsonNode fence = mapper.readTree(Files.readString(marker(outboxDir)));
+			assertEquals("node:1", fence.path("taskId").asText());
+			assertTrue(fence.has("taskId"));
+			assertEquals(1, pendingCount(outboxDir));
+
+			taskDelayMillis = 0;
+			taskReply = null;
+			service.commit();
+			assertEquals(0, pendingCount(outboxDir));
 		} finally {
 			service.shutdown();
 		}
@@ -1027,6 +1455,206 @@ public class HttpFtsSearchServiceTest {
 		assertEquals(0, pendingCount(outboxDir));
 	}
 
+	@Test
+	public void completedDeleteIsNotResubmittedWhenCountConfirmationFails() throws Exception {
+		Path outboxDir = newOutbox();
+
+		// The first count response is deliberately incomplete. The next count
+		// response uses the normal successful response configured in setUp().
+		countReplies = List.of("{\"count\":0}");
+
+		HttpFtsSearchService service = new HttpFtsSearchService(
+				endpoint(), "/_bulk", true, outboxDir.toString());
+
+		try {
+			service.begin();
+			service.clear();
+			addStatement(service, "after-clear");
+
+			try {
+				service.commit();
+				fail("Expected the first delete count confirmation to fail");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage().contains("Invalid Elasticsearch response field"));
+			}
+
+			assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
+			assertEquals(1, pendingCount(outboxDir));
+			Path progress = progressMarker(outboxDir);
+			JsonNode state = mapper.readTree(Files.readString(progress));
+			assertEquals("clear:0", state.path("taskCompleted").asText());
+			service.commit();
+			assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
+			assertEquals(2, countRequests.get());
+			assertTrue(paths.contains("/_bulk"));
+			assertEquals(0, pendingCount(outboxDir));
+			assertFalse(Files.exists(progress));
+			try (var files = Files.list(outboxDir)) {
+				assertFalse(files.anyMatch(path -> path.toString().endsWith(".uncertain")));
+			}
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	@Test
+	public void countConfirmationRecoversAcrossInstancesWithoutReplayingEarlierBulk() throws Exception {
+		Path outboxDir = newOutbox();
+		countReplies = List.of("{\"count\":0}", "{\"count\":0}");
+		HttpFtsSearchService first = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		try {
+			first.begin();
+			addStatement(first, "before-clear");
+			first.clearContexts(vf.createIRI("urn:ctx"));
+			addStatement(first, "after-clear");
+			try {
+				first.commit();
+				fail("Expected count confirmation failure");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage().contains("Invalid Elasticsearch response field"));
+			}
+			assertEquals("clear:1", mapper.readTree(Files.readString(progressMarker(outboxDir)))
+					.path("taskCompleted").asText());
+		} finally {
+			first.shutdown();
+		}
+		HttpFtsSearchService second = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		try {
+			try {
+				second.commit();
+				fail("Expected repeated count confirmation failure");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage().contains("Invalid Elasticsearch response field"));
+			}
+			assertEquals(List.of("/_bulk", "/_refresh", "/_delete_by_query", "/_count", "/_count"), paths);
+			assertEquals(1, pendingCount(outboxDir));
+			second.commit();
+			assertEquals(List.of("/_bulk", "/_refresh", "/_delete_by_query", "/_count", "/_count",
+					"/_count", "/_bulk"), paths);
+			assertEquals(0, pendingCount(outboxDir));
+			assertTrue(body.get().contains("after-clear"));
+			assertFalse(body.get().contains("before-clear"));
+			try (var files = Files.list(outboxDir)) {
+				assertFalse(files.anyMatch(path -> path.toString().endsWith(".progress")
+						|| path.toString().endsWith(".uncertain")));
+			}
+		} finally {
+			second.shutdown();
+		}
+	}
+
+	@Test
+	public void recoveredCountWithRemainingDocumentsResubmitsDeletion() throws Exception {
+		Path outboxDir = newOutbox();
+		countReplies = List.of("{\"count\":0}", "{\"count\":1," + SHARDS + "}");
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		try {
+			service.begin();
+			service.clear();
+			try {
+				service.commit();
+				fail("Expected count confirmation failure");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage().contains("Invalid Elasticsearch response field"));
+			}
+			service.commit();
+			assertEquals(2, Collections.frequency(paths, "/_delete_by_query"));
+			assertEquals(3, countRequests.get());
+			assertEquals(0, pendingCount(outboxDir));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	@Test
+	public void invalidReplayProgressBlocksRequestsAndRetainsPayload() throws Exception {
+		Path outboxDir = newOutbox();
+		Path payload = outboxDir.resolve("1-test.jsonl");
+		Files.writeString(payload, "{\"op\":\"clear\"}\n");
+		Path progress = outboxDir.resolve("1-test.jsonl.uncertain.progress");
+		Files.writeString(progress, "{\"version\":1,\"completedOperations\":-1}");
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		try {
+			try {
+				service.commit();
+				fail("Expected invalid progress to block replay");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage().contains("Invalid FTS replay progress"));
+			}
+			assertEquals(0, requests.get());
+			assertTrue(Files.exists(payload));
+			assertTrue(Files.exists(progress));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	@Test
+	public void persistedCompletionRemovesStaleFenceWithoutPollingExpiredTask() throws Exception {
+		Path outboxDir = newOutbox();
+		countReplies = List.of("{\"count\":0}");
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		try {
+			service.begin();
+			service.clear();
+			try {
+				service.commit();
+				fail("Expected count confirmation failure");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage().contains("Invalid Elasticsearch response field"));
+			}
+			Path progress = progressMarker(outboxDir);
+			Path fence = progress.resolveSibling(progress.getFileName().toString().replaceFirst("\\.progress$", ""));
+			Files.writeString(fence, "{\"version\":1,\"kind\":\"delete\",\"requestId\":\"test\","
+					+ "\"operation\":\"clear:0\",\"taskId\":\"node:1\"}");
+			int polls = taskRequests.get();
+			taskStatus = 404;
+			service.commit();
+			assertEquals(polls, taskRequests.get());
+			assertEquals(1, Collections.frequency(paths, "/_delete_by_query"));
+			assertFalse(Files.exists(fence));
+			assertFalse(Files.exists(progress));
+			assertEquals(0, pendingCount(outboxDir));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	@Test
+	public void laterBulkFailureDoesNotReplayConfirmedClear() throws Exception {
+		Path outboxDir = newOutbox();
+		bulkResponseFactory = this::bulkFailureResponse;
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		try {
+			service.begin();
+			service.clear();
+			addStatement(service, "after-clear");
+			try {
+				service.commit();
+				fail("Expected bulk item failure");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage().contains("HTTP 400"));
+			}
+			assertEquals(1, mapper.readTree(Files.readString(progressMarker(outboxDir)))
+					.path("completedOperations").longValue());
+			bulkResponseFactory = null;
+			responseBody = null;
+			service.commit();
+			assertEquals(List.of("/_refresh", "/_delete_by_query", "/_count", "/_bulk", "/_bulk"), paths);
+			assertEquals(0, pendingCount(outboxDir));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	private Path progressMarker(Path outboxDir) throws IOException {
+		try (var files = Files.list(outboxDir)) {
+			return files.filter(path -> path.toString().endsWith(".uncertain.progress"))
+					.findFirst()
+					.orElseThrow();
+		}
+	}
+
 	private Path marker(Path outboxDir) throws IOException {
 		try (var files = Files.list(outboxDir)) {
 			return files.filter(path -> path.toString().endsWith(".uncertain")).findFirst().orElseThrow();
@@ -1088,6 +1716,7 @@ public class HttpFtsSearchServiceTest {
 		if (path.endsWith("/_delete_by_query")) {
 			deleteBody.set(body.get());
 			deleteQuery.set(exchange.getRequestURI().getQuery());
+			deleteOpaqueId = exchange.getRequestHeaders().getFirst("X-Opaque-Id");
 			reply = deleteSubmission;
 			status = deleteStatus;
 		} else if (path.endsWith("/_refresh")) {
@@ -1095,6 +1724,9 @@ public class HttpFtsSearchServiceTest {
 		} else if (path.endsWith("/_count")) {
 			int index = countRequests.getAndIncrement();
 			reply = index < countReplies.size() ? countReplies.get(index) : countResponse;
+		} else if (path.endsWith("/_bulk")) {
+			reply = bulkResponseFactory != null ? bulkResponseFactory.create(body.get())
+					: responseBody == null ? successfulBulkResponse(body.get()) : responseBody;
 		}
 		try {
 			if (requestEntered != null) {
@@ -1122,8 +1754,17 @@ public class HttpFtsSearchServiceTest {
 		taskRequestTimes.add(System.nanoTime());
 		boolean listing = exchange.getRequestURI().getPath().equals("/_tasks");
 		int status = index < taskStatuses.size() ? taskStatuses.get(index) : listing ? taskListingStatus : taskStatus;
-		String reply = listing ? taskListing : taskReply == null
-				? "{\"completed\":true,\"response\":" + deleteResponse + "}" : taskReply;
+		String reply = listing
+				? taskDiscoveryMatchesSubmission ? taskListingForDelete() : taskListing
+				: taskReply == null ? "{\"completed\":true,\"response\":" + deleteResponse + "}" : taskReply;
+		if (taskDelayMillis > 0) {
+			try {
+				Thread.sleep(taskDelayMillis);
+			} catch (InterruptedException error) {
+				Thread.currentThread().interrupt();
+				throw new IOException("Interrupted while delaying task response", error);
+			}
+		}
 		if (status == 429 && taskRetryAfter != null) {
 			exchange.getResponseHeaders().set("Retry-After", taskRetryAfter);
 		}
@@ -1131,5 +1772,79 @@ public class HttpFtsSearchServiceTest {
 		exchange.sendResponseHeaders(status, bytes.length);
 		exchange.getResponseBody().write(bytes);
 		exchange.close();
+	}
+
+	private String successfulBulkResponse(String requestBody) throws IOException {
+		return bulkResponseFor(requestBody, false, false);
+	}
+
+	private String deleteNotFoundBulkResponse(String requestBody) throws IOException {
+		JsonNode action = firstBulkAction(requestBody);
+		String operation = action.fieldNames().next();
+		String id = action.path(operation).path("_id").asText();
+		return mapper.writeValueAsString(Map.of("errors", true, "items", List.of(Map.of(operation,
+				Map.of("_id", id, "status", 404, "result", "not_found")))));
+	}
+
+	private String bulkFailureResponse(String requestBody) throws IOException {
+		JsonNode action = firstBulkAction(requestBody);
+		String operation = action.fieldNames().next();
+		String id = action.path(operation).path("_id").asText();
+		return mapper.writeValueAsString(Map.of("errors", true, "items", List.of(Map.of(operation,
+				Map.of("_id", id, "status", 400, "error", Map.of("type", "bad_mapping"))))));
+	}
+
+	private JsonNode firstBulkAction(String requestBody) throws IOException {
+		for (String line : requestBody.lines().toList()) {
+			JsonNode action = mapper.readTree(line);
+			if (action.isObject() && action.size() == 1) {
+				String operation = action.fieldNames().next();
+				if ("index".equals(operation) || "delete".equals(operation)) {
+					return action;
+				}
+			}
+		}
+		throw new IOException("Test bulk request did not contain an action");
+	}
+
+	private String bulkResponseFor(String requestBody, boolean reverse, boolean changeFirstOperation)
+			throws IOException {
+		List<JsonNode> actions = new ArrayList<>();
+		for (String line : requestBody.lines().toList()) {
+			JsonNode action = mapper.readTree(line);
+			if (action.isObject() && action.size() == 1) {
+				String operation = action.fieldNames().next();
+				if ("index".equals(operation) || "delete".equals(operation)) {
+					actions.add(action);
+				}
+			}
+		}
+		if (reverse) {
+			Collections.reverse(actions);
+		}
+		List<Map<String, Object>> items = new ArrayList<>();
+		for (int index = 0; index < actions.size(); index++) {
+			JsonNode action = actions.get(index);
+			String operation = action.fieldNames().next();
+			String responseOperation = changeFirstOperation && index == 0
+					? "index".equals(operation) ? "delete" : "index"
+					: operation;
+			String id = action.path(operation).path("_id").asText();
+			items.add(Map.of(responseOperation,
+					Map.of("_id", id, "status", "index".equals(responseOperation) ? 201 : 200)));
+		}
+		return mapper.writeValueAsString(Map.of("errors", false, "items", items));
+	}
+
+	@FunctionalInterface
+	private interface BulkResponseFactory {
+		String create(String requestBody) throws IOException;
+	}
+
+	private String taskListingForDelete() throws IOException {
+		return mapper.writeValueAsString(Map.of("tasks", List.of(Map.of(
+				"node", "node",
+				"id", 1,
+				"headers", Map.of("X-Opaque-Id", deleteOpaqueId)))));
 	}
 }

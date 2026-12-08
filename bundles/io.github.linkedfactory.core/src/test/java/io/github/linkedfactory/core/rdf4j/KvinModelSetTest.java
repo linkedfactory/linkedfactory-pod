@@ -1,5 +1,7 @@
 package io.github.linkedfactory.core.rdf4j;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.google.inject.Guice;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -14,10 +16,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class KvinModelSetTest {
+    private static final ObjectMapper MAPPER = new ObjectMapper();
     private HttpServer server;
 
     @Test
@@ -73,11 +79,31 @@ public class KvinModelSetTest {
     }
 
     private void handleRequest(HttpExchange exchange) throws IOException {
-         final byte[] BULK_SUCCESS_RESPONSE =
-                "{\"errors\":false,\"items\":[]}".getBytes(StandardCharsets.UTF_8);
-
-        exchange.sendResponseHeaders(200, BULK_SUCCESS_RESPONSE.length);
-        exchange.getResponseBody().write(BULK_SUCCESS_RESPONSE);
+        byte[] response;
+        if (exchange.getRequestURI().getPath().endsWith("/_bulk")) {
+            String requestBody;
+            try (InputStream in = exchange.getRequestBody()) {
+                requestBody = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+            }
+            List<Map<String, Object>> items = new ArrayList<>();
+            for (String line : requestBody.lines().toList()) {
+                JsonNode action = MAPPER.readTree(line);
+                if (action.isObject() && action.size() == 1) {
+                    String operation = action.fieldNames().next();
+                    if ("index".equals(operation) || "delete".equals(operation)) {
+                        items.add(Map.of(operation, Map.of(
+                                "_id", action.path(operation).path("_id").asText(),
+                                "status", "index".equals(operation) ? 201 : 200)));
+                    }
+                }
+            }
+            response = MAPPER.writeValueAsBytes(Map.of("errors", false, "items", items));
+        } else {
+            response = "{\"hits\":{\"total\":{\"value\":0,\"relation\":\"eq\"},\"hits\":[]}}"
+                    .getBytes(StandardCharsets.UTF_8);
+        }
+        exchange.sendResponseHeaders(200, response.length);
+        exchange.getResponseBody().write(response);
         exchange.close();
     }
 

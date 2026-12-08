@@ -186,6 +186,13 @@ The mapping used in xref:how-to:enable-full-text-search.adoc#_create_the_search_
 
 Changes are written to `fts:outboxDir` as JSON Lines when a transaction commits and are then sent to the search server.
 If sending fails, the files stay in the outbox and are sent again with the next commit.
+Acknowledged operations are checkpointed durably and skipped during recovery.
+If a deletion task completes but count confirmation fails, recovery retries the count without resubmitting the deletion.
+A valid count with matching documents triggers another deletion attempt.
+Unknown task outcomes block later operations until the original task is proven complete.
+Polling budget exhaustion reports the last observed failure.
+If a transport timeout follows an HTTP failure, the error includes both the timeout and the last HTTP response error.
+For a blocked outbox, follow xref:how-to:recover-full-text-outbox.adoc[]; an empty task listing does not prove that a request was rejected.
 
 The format of these requests is not yet stable.
 Example payloads are in `bundles/io.github.linkedfactory.core/src/test/resources/fts/`.

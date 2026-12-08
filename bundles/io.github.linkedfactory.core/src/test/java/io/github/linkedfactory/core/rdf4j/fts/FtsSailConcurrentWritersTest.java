@@ -1,5 +1,7 @@
 package io.github.linkedfactory.core.rdf4j.fts;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import io.github.linkedfactory.core.rdf4j.fts.elastic.HttpFtsSearchService;
@@ -23,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -40,8 +43,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 public class FtsSailConcurrentWritersTest {
-	private static final byte[] BULK_SUCCESS_RESPONSE =
-			"{\"errors\":false,\"items\":[]}".getBytes(StandardCharsets.UTF_8);
+	private static final ObjectMapper MAPPER = new ObjectMapper();
 
 	private final SimpleValueFactory vf = SimpleValueFactory.getInstance();
 	@Rule
@@ -644,11 +646,25 @@ public class FtsSailConcurrentWritersTest {
 
 	private void handleRequest(HttpExchange exchange) throws IOException {
 		requests.incrementAndGet();
+		String requestBody;
 		try (InputStream in = exchange.getRequestBody()) {
-			in.readAllBytes();
+			requestBody = new String(in.readAllBytes(), StandardCharsets.UTF_8);
 		}
-		exchange.sendResponseHeaders(200, BULK_SUCCESS_RESPONSE.length);
-		exchange.getResponseBody().write(BULK_SUCCESS_RESPONSE);
+		List<Map<String, Object>> items = new ArrayList<>();
+		for (String line : requestBody.lines().toList()) {
+			JsonNode action = MAPPER.readTree(line);
+			if (action.isObject() && action.size() == 1) {
+				String operation = action.fieldNames().next();
+				if ("index".equals(operation) || "delete".equals(operation)) {
+					items.add(Map.of(operation, Map.of(
+							"_id", action.path(operation).path("_id").asText(),
+							"status", "index".equals(operation) ? 201 : 200)));
+				}
+			}
+		}
+		byte[] response = MAPPER.writeValueAsBytes(Map.of("errors", false, "items", items));
+		exchange.sendResponseHeaders(200, response.length);
+		exchange.getResponseBody().write(response);
 		exchange.close();
 	}
 
