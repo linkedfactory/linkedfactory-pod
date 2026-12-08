@@ -16,11 +16,11 @@ Namespace: `http://linkedfactory.github.io/config/sail/fts#`
 
 |`fts:backend`
 |`"elastic"`
-|Search backend. `elastic` is the only available backend. An unknown value fails the query with a list of available backends.
+|Search backend. `elastic` is the only available backend. An unsupported value fails repository configuration during startup and lists the available backends.
 
 |`fts:endpoint`
-|none
-|Base URL of the search server, for example `"http://localhost:9200"`. Without an endpoint, nothing is indexed and searches return no results.
+|Required for `elastic`
+|Base URL of the search server, for example `"http://localhost:9200"`.
 
 |`fts:bulkPath`
 |`"/fts/bulk"`
@@ -43,8 +43,12 @@ Namespace: `http://linkedfactory.github.io/config/sail/fts#`
 |Timeout for indexing requests in milliseconds. Must be positive.
 
 |`fts:outboxDir`
-|`<java.io.tmpdir>/linkedfactory-fts-outbox`
-|Local directory in which changes are stored until the search server has confirmed them.
+|Required
+|Absolute path to a writable local directory on persistent storage. FTS startup fails if it is omitted. The outbox must survive restarts for crash recovery.
+
+|`fts:storeIdentity`
+|Required
+|Stable, non-empty identity for the store that owns this outbox. Keep it unchanged across restarts, and use a dedicated outbox directory for each store.
 
 |`fts:excludedModels`
 |none

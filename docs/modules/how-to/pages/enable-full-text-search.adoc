@@ -67,6 +67,8 @@ Replace the definition of `<urn:enilink:data>` in the platform configuration wit
         sail:sailType "fts:FtsSail" ;
         fts:backend "elastic" ;
         fts:endpoint "http://localhost:9200" ;
+        fts:outboxDir "/var/lib/linkedfactory/fts-outbox" ;
+        fts:storeIdentity "linkedfactory-data" ;
         fts:bulkPath "/linkedfactory/_bulk" ;
         fts:searchPath "/linkedfactory/_search" ;
         sail:delegate [
@@ -78,7 +80,9 @@ Replace the definition of `<urn:enilink:data>` in the platform configuration wit
   ] .
 ----
 
-Adjust `fts:endpoint` to your server and the index name in both paths to your index.
+Adjust `fts:endpoint` to your server and the index name in both paths to your index. Create the
+`fts:outboxDir` directory on persistent storage and make it writable by Pod. Keep
+`fts:storeIdentity` stable for this store across restarts.
 Keep `/_bulk` at the end of `fts:bulkPath`; Pod derives the path for deletions from it.
 
 `configurations/default-with-search.ttl` in the repository contains a complete configuration with this repository.
