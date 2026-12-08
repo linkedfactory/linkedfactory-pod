@@ -90,4 +90,4 @@ A working login alone does not show that `/files` is protected.
 == Next steps
 
 * xref:explanation:security-model.adoc[]: identity, permissions, and which interfaces they cover
-* xref:reference:configuration.adoc[]: login, storage, and JAAS configuration
+* xref:reference:configuration.adoc[]: login and storage configuration
