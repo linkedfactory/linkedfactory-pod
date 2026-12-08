@@ -30,7 +30,7 @@ import net.enilink.vocab.rdf.RDF
 import net.liftweb.common.Box
 import net.liftweb.http.{RequestVar, S}
 import org.eclipse.core.runtime.Platform
-import org.osgi.framework.{FrameworkUtil, ServiceReference}
+import org.osgi.framework.{BundleContext, FrameworkUtil, ServiceReference}
 import org.osgi.util.tracker.{ServiceTracker, ServiceTrackerCustomizer}
 import org.slf4j.LoggerFactory
 
@@ -111,8 +111,17 @@ object Data {
     }
   }
 
-  // KvinManager registers the store when it is opened, which may be after Data is initialized
-  private val kvinTracker: Option[ServiceTracker[Kvin, Kvin]] = Option(bundleContext).map { ctx =>
+  private var kvinTracker: Option[ServiceTracker[Kvin, Kvin]] = None
+
+  /**
+   * Sets up the data model as soon as the value store is registered. KvinManager registers it when it is opened,
+   * which may be after the boot.
+   */
+  def open(): Unit = synchronized {
+    if (kvinTracker.isEmpty) kvinTracker = Option(bundleContext).map(openTracker)
+  }
+
+  private def openTracker(ctx: BundleContext): ServiceTracker[Kvin, Kvin] = {
     val tracker = new ServiceTracker[Kvin, Kvin](ctx, classOf[Kvin], new ServiceTrackerCustomizer[Kvin, Kvin] {
       override def addingService(reference: ServiceReference[Kvin]): Kvin = {
         val kvin = ctx.getService(reference)
@@ -141,7 +150,10 @@ object Data {
    */
   def kvin: Option[Kvin] = kvinTracker.flatMap(tracker => Option(tracker.getService))
 
-  def close(): Unit = kvinTracker.foreach(_.close())
+  def close(): Unit = synchronized {
+    kvinTracker.foreach(_.close())
+    kvinTracker = None
+  }
 
   private def setUp(kvin: Kvin): Unit = {
     kvin.addListener(hierarchyListener)
