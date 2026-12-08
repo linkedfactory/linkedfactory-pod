@@ -7,7 +7,8 @@ import org.apache.commons.io.FileUtils;
 import org.openjdk.jmh.annotations.*;
 import org.openjdk.jmh.runner.Runner;
 import org.openjdk.jmh.runner.RunnerException;
-import org.openjdk.jmh.runner.options.Options;
+import org.openjdk.jmh.runner.options.CommandLineOptionException;
+import org.openjdk.jmh.runner.options.CommandLineOptions;
 import org.openjdk.jmh.runner.options.OptionsBuilder;
 
 import java.io.IOException;
@@ -45,11 +46,18 @@ public class KvinMemTableWriteBenchmark {
 	AtomicLong nextTime = new AtomicLong();
 	int nextItem;
 
-	public static void main(String[] args) throws RunnerException {
-		Options opt = new OptionsBuilder()
-				.include(KvinMemTableWriteBenchmark.class.getSimpleName())
-				.build();
-		new Runner(opt).run();
+	/**
+	 * Runs the benchmarks with the usual JMH arguments; without a benchmark pattern, all
+	 * benchmarks of this class.
+	 */
+	public static void main(String[] args) throws RunnerException, CommandLineOptionException {
+		CommandLineOptions cmdOptions = new CommandLineOptions(args);
+		OptionsBuilder builder = new OptionsBuilder();
+		builder.parent(cmdOptions);
+		if (cmdOptions.getIncludes().isEmpty()) {
+			builder.include(KvinMemTableWriteBenchmark.class.getSimpleName());
+		}
+		new Runner(builder.build()).run();
 	}
 
 	@Setup(Level.Iteration)

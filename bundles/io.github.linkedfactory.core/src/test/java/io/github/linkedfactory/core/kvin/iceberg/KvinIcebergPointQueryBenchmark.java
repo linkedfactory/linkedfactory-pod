@@ -14,7 +14,8 @@ import org.openjdk.jmh.annotations.*;
 import org.openjdk.jmh.infra.Blackhole;
 import org.openjdk.jmh.runner.Runner;
 import org.openjdk.jmh.runner.RunnerException;
-import org.openjdk.jmh.runner.options.Options;
+import org.openjdk.jmh.runner.options.CommandLineOptionException;
+import org.openjdk.jmh.runner.options.CommandLineOptions;
 import org.openjdk.jmh.runner.options.OptionsBuilder;
 
 import java.io.File;
@@ -68,11 +69,18 @@ public class KvinIcebergPointQueryBenchmark {
 	URI[] properties;
 	int counter;
 
-	public static void main(String[] args) throws RunnerException {
-		Options opt = new OptionsBuilder()
-				.include(KvinIcebergPointQueryBenchmark.class.getSimpleName())
-				.build();
-		new Runner(opt).run();
+	/**
+	 * Runs the benchmarks with the usual JMH arguments; without a benchmark pattern, all
+	 * benchmarks of this class.
+	 */
+	public static void main(String[] args) throws RunnerException, CommandLineOptionException {
+		CommandLineOptions cmdOptions = new CommandLineOptions(args);
+		OptionsBuilder builder = new OptionsBuilder();
+		builder.parent(cmdOptions);
+		if (cmdOptions.getIncludes().isEmpty()) {
+			builder.include(KvinIcebergPointQueryBenchmark.class.getSimpleName());
+		}
+		new Runner(builder.build()).run();
 	}
 
 	@Setup(Level.Trial)
