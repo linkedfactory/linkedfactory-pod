@@ -876,6 +876,84 @@ public class KvinIcebergTest {
 	}
 
 	@Test
+	public void storesRecordsArraysAndUrisWithIds() {
+		URI field = URIs.createURI("urn:test:" + "field".repeat(40));
+		URI link = URIs.createURI("urn:test:link");
+		Record nested = new Record(link, other);
+		Record record = new Record(field, 1.5).append(new Record(link, nested));
+		Object[] array = {other, 2L, nested};
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, item, property, 3, 0, record),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, item, property, 2, 0, array),
+				new KvinTuple(Kvin.DEFAULT_CONTEXT, item, property, 1, 0, other));
+
+		// the record store holds IDs instead of the URIs
+		var ids = store.getIdStore();
+		long contextId = ids.getId(Kvin.DEFAULT_CONTEXT, io.github.linkedfactory.core.kvin.ids.IdKind.CONTEXT, false);
+		long itemId = ids.getId(item, io.github.linkedfactory.core.kvin.ids.IdKind.ITEM, false);
+		long propertyId = ids.getId(property, io.github.linkedfactory.core.kvin.ids.IdKind.PROPERTY, false);
+		assertNotEquals(0, ids.getId(field, io.github.linkedfactory.core.kvin.ids.IdKind.PROPERTY, false));
+		assertNotEquals(0, ids.getId(link, io.github.linkedfactory.core.kvin.ids.IdKind.PROPERTY, false));
+		try (var rows = store.getRecordStore().fetch(itemId, propertyId, contextId, 0)) {
+			List<KvinRecord> stored = rows.toList();
+			assertEquals(3, stored.size());
+			for (KvinRecord row : stored) {
+				byte[] bytes = (byte[]) row.value();
+				assertTrue(io.github.linkedfactory.core.kvin.records.Records.isIdEncoded(bytes));
+				assertFalse(new String(bytes, java.nio.charset.StandardCharsets.ISO_8859_1).contains("urn:"));
+			}
+		}
+
+		store.close();
+		store = new KvinIceberg(directory.toString());
+		List<KvinTuple> tuples = store.fetch(item, property, null, 0).toList();
+		assertEquals(3, tuples.size());
+		assertEquals(record, tuples.get(0).value);
+		assertArrayEquals(array, (Object[]) tuples.get(1).value);
+		assertEquals(other, tuples.get(2).value);
+		// also when the values of several properties are read in batches
+		assertEquals(record, store.fetch(item, null, null, 0).next().value);
+	}
+
+	@Test
+	public void readsRecordsStoredWithUris() {
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, item, property, 1, 0, 0));
+		var ids = store.getIdStore();
+		long contextId = ids.getId(Kvin.DEFAULT_CONTEXT, io.github.linkedfactory.core.kvin.ids.IdKind.CONTEXT, false);
+		long itemId = ids.getId(item, io.github.linkedfactory.core.kvin.ids.IdKind.ITEM, false);
+		long propertyId = ids.getId(property, io.github.linkedfactory.core.kvin.ids.IdKind.PROPERTY, false);
+		Record record = new Record(URIs.createURI("urn:test:field"), other);
+		// the record store encodes the record with its URIs, as before IDs were used
+		store.getRecordStore().put(new KvinRecord(contextId, itemId, propertyId, 2, 0, record));
+		assertEquals(record, store.fetch(item, property, null, 0).next().value);
+	}
+
+	@Test
+	public void appendsRecordsAndSeriesWithIds() throws Exception {
+		Record record = new Record(URIs.createURI("urn:test:field"), other);
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, item, property, 1, 0, 0));
+		var ids = store.getIdStore();
+		long contextId = ids.getId(Kvin.DEFAULT_CONTEXT, io.github.linkedfactory.core.kvin.ids.IdKind.CONTEXT, false);
+		long itemId = ids.getId(item, io.github.linkedfactory.core.kvin.ids.IdKind.ITEM, false);
+		long propertyId = ids.getId(property, io.github.linkedfactory.core.kvin.ids.IdKind.PROPERTY, false);
+		store.appendRecords(List.of(List.of(new KvinRecord(contextId, itemId, propertyId, 2, 0, record))));
+
+		URI otherProperty = URIs.createURI("urn:test:otherProperty");
+		try (var source = new io.github.linkedfactory.core.kvin.memtable.KvinMemTable(directory.toPath().resolve("source"))) {
+			source.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, item, otherProperty, 3, 0, record));
+			store.appendSeries(source, source.fetchLatest().toList());
+		}
+
+		long otherPropertyId = ids.getId(otherProperty, io.github.linkedfactory.core.kvin.ids.IdKind.PROPERTY, false);
+		for (long id : new long[]{propertyId, otherPropertyId}) {
+			try (var rows = store.getRecordStore().fetch(itemId, id, contextId, 1)) {
+				assertTrue(io.github.linkedfactory.core.kvin.records.Records.isIdEncoded((byte[]) rows.next().value()));
+			}
+		}
+		assertEquals(record, store.fetch(item, property, null, 0).next().value);
+		assertEquals(record, store.fetch(item, otherProperty, null, 0).next().value);
+	}
+
+	@Test
 	public void appendsNothingWithoutSeries() {
 		store.appendSeries(store, List.of());
 		assertNull(valueTable().currentSnapshot());

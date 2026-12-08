@@ -109,10 +109,14 @@ import java.util.function.Predicate;
  * {@link Records#encodeRecord(Object)}. A {@code byte[]} or {@link ByteBuffer} value is a value
  * that is already in this encoding, for example the value of a row of another data file or of
  * a {@link io.github.linkedfactory.core.kvin.memtable.KvinMemTable}, and is stored unchanged.
- * Other bytes are not a KVIN value: they are stored, but fetches cannot decode them. Fetches
- * return the values of {@code valueObject} decoded, see {@link Records#decodeRecord(ByteBuffer)},
- * so that {@code BigInteger} and {@code BigDecimal} values are returned as {@code Long} and
- * {@code Double}, as the encoding stores them.</p>
+ * Bytes of {@link Records#encodeWithIds(java.lang.Object, java.util.Map, java.util.Map)}, whose
+ * records and URIs refer to the IDs of a URI-ID store, are stored unchanged as well; this is how
+ * {@link KvinIceberg} stores records, arrays and URIs. Other bytes are not a KVIN value: they are
+ * stored, but fetches cannot decode them. Fetches return the values of {@code valueObject}
+ * decoded, see {@link Records#decodeRecord(ByteBuffer)}, so that {@code BigInteger} and
+ * {@code BigDecimal} values are returned as {@code Long} and {@code Double}, as the encoding
+ * stores them. Values with IDs are returned as {@code byte[]}, as this store has no URI-ID
+ * mappings to decode them.</p>
  *
  * <p>After a successful append, tiered compaction runs in a background thread, one
  * compaction at a time per store. A file's tier is {@code floor(log_F(recordCount))},
@@ -1602,7 +1606,14 @@ public class IcebergRecordStore implements KvinRecordStore {
 						Object value = row.value();
 
 						if (value instanceof ByteBuffer bytes) {
-							value = Records.decodeRecord(bytes.duplicate());
+							if (Records.isIdEncoded(bytes)) {
+								// only the owner of the URI-ID mappings can decode the value
+								byte[] copy = new byte[bytes.remaining()];
+								bytes.duplicate().get(copy);
+								value = copy;
+							} else {
+								value = Records.decodeRecord(bytes.duplicate());
+							}
 						}
 
 						next = new KvinRecord(contextId, itemId, propertyId, time, nanos, seqNr, value);
