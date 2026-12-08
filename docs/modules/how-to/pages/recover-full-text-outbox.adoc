@@ -1,0 +1,39 @@
+= Recover a blocked full-text search outbox
+:description: Safely investigate and recover a full-text search outbox blocked by an uncertain Elasticsearch request.
+
+Pod keeps an outbox payload and an `.uncertain` marker when it cannot prove whether Elasticsearch finished a request. Keep both files until the original request is known to be terminal. An empty task listing alone does not prove that Elasticsearch rejected the request.
+
+== Before you start
+
+* Access to the Elasticsearch endpoint configured by `fts:endpoint`.
+* Access to the local directory configured by `fts:outboxDir`.
+* Set `FTS_ENDPOINT` to the root endpoint and, when available, `TASK_ID` to the marker's task ID.
+
+== Inspect the uncertainty marker
+
+Stop Pod before editing outbox files. Copy the complete outbox directory to a safe location, then inspect the `.uncertain` marker beside the pending `.jsonl` payload. Record its `requestId`, `kind`, and `taskId`, if present.
+
+If the marker contains a `taskId`, ask Elasticsearch for the task:
+
+[source,bash]
+----
+curl --fail-with-body "$FTS_ENDPOINT/_tasks/$TASK_ID?wait_for_completion=false"
+----
+
+If it has no task ID, look for a task with the marker's opaque request ID:
+
+[source,bash]
+----
+curl --fail-with-body \
+  "$FTS_ENDPOINT/_tasks?detailed=true&group_by=none&actions=*delete/byquery,*bulk"
+----
+
+Match the marker's `requestId` to `tasks[].headers.X-Opaque-Id`. A matching task is still running or has a stored result; keep the marker and let Pod reconcile it.
+
+== Recover after Elasticsearch confirms termination
+
+An empty task listing is not sufficient evidence to replay. If Elasticsearch no longer returns the task, use Elasticsearch logs or other authoritative records to establish that the request has terminated and determine its outcome. If you cannot establish that, leave the outbox unchanged and escalate for manual reconciliation.
+
+After confirming termination, stop Pod if it has been restarted, keep the `.jsonl` payload and any `.progress` file, and remove only the matching `.uncertain` marker. Restart Pod and trigger a commit so it replays the unchanged payload in order. Check the Pod log and Elasticsearch index to confirm recovery before resuming normal writes.
+
+Do not delete the payload or progress file to clear a blocked outbox. See xref:reference:full-text-search.adoc[] for the outbox behaviour and format stability.
