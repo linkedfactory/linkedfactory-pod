@@ -183,6 +183,58 @@ public class LuceneFtsIndexTest {
 	}
 
 	@Test
+	public void clearContextsOnASubjectWithTwoNamedContextsKeepsTheOtherContextsEntry() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		IRI title = vf.createIRI("urn:title");
+		IRI body = vf.createIRI("urn:body");
+		IRI ctxA = vf.createIRI("urn:ctx:a");
+		IRI ctxB = vf.createIRI("urn:ctx:b");
+		commit(Set.of(
+				vf.createStatement(s1, title, vf.createLiteral("fox"), ctxA),
+				vf.createStatement(s1, body, vf.createLiteral("hound"), ctxB)
+		), Set.of());
+		assertEquals(1, searchBackend.search(new FtsSearchRequest("fox", null, 10, null, false, null)).size());
+		assertEquals(1, searchBackend.search(new FtsSearchRequest("hound", null, 10, null, false, null)).size());
+
+		searchService.begin();
+		searchService.clearContexts(ctxA);
+		searchService.commit();
+
+		assertEquals("the cleared context's entry must be removed",
+				0, searchBackend.search(new FtsSearchRequest("fox", null, 10, null, false, null)).size());
+		assertEquals("the other named context on the same subject must survive",
+				1, searchBackend.search(new FtsSearchRequest("hound", null, 10, null, false, null)).size());
+	}
+
+	@Test
+	public void clearContextsSurvivesAFreshIndexReopenOnTheSameDirectory() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		IRI title = vf.createIRI("urn:title");
+		IRI body = vf.createIRI("urn:body");
+		IRI ctxA = vf.createIRI("urn:ctx:a");
+		commit(Set.of(
+				vf.createStatement(s1, title, vf.createLiteral("fox"), ctxA),
+				vf.createStatement(s1, body, vf.createLiteral("hound"))
+		), Set.of());
+
+		searchService.begin();
+		searchService.clearContexts(ctxA);
+		searchService.commit();
+
+		// Close and reopen a brand-new index/writer/reader on the same directory instead of
+		// reusing the live in-process one, so this proves the clear was actually committed to
+		// disk rather than only visible through the reader that already observed the change.
+		index.close();
+		index = new LuceneFtsIndex(indexDir);
+		searchBackend = new LuceneFtsSearchBackend(index);
+
+		assertEquals("the context clear must be durable across a fresh index reopen",
+				0, searchBackend.search(new FtsSearchRequest("fox", null, 10, null, false, null)).size());
+		assertEquals("the entry without a context must survive the reopen",
+				1, searchBackend.search(new FtsSearchRequest("hound", null, 10, null, false, null)).size());
+	}
+
+	@Test
 	public void clearContextsIgnoresSubjectsThatOnlyHaveEntriesWithoutAContext() throws Exception {
 		IRI s1 = vf.createIRI("urn:item:1");
 		IRI title = vf.createIRI("urn:title");
