@@ -66,14 +66,14 @@ Remove the comment characters, or add the entry, and fill in the values from abo
 
 [source,turtle]
 ----
-@prefix cfg: <tag:enilink.net,2026:config/> .
+@prefix config: <tag:enilink.net,2026:config/> .
 @prefix opt: <tag:enilink.net,2026:config/option/> .
 
-cfg:login cfg:login.bearer <#bearer> .
+config:login config:login.bearer <#bearer> .
 
-<#bearer> cfg:login.name "Bearer" ;
-    cfg:login.modules ( [
-        cfg:module.name "oidc" ;
+<#bearer> config:login.name "Bearer" ;
+    config:login.modules ( [
+        config:module.name "oidc" ;
         opt:jwksUrl "https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys" ;
         opt:issuer "https://login.microsoftonline.com/<tenant-id>/v2.0" ;
         opt:audience "<application ID of Pod>" ;
@@ -82,7 +82,7 @@ cfg:login cfg:login.bearer <#bearer> .
 ----
 
 Pod uses this entry for every request with a bearer token.
-Without `cfg:login.bearer`, Pod ignores bearer tokens.
+Without `config:login.bearer`, Pod ignores bearer tokens.
 xref:reference:configuration.adoc#_bearer_tokens[Bearer tokens] lists all options, for example how to map a role to a group with another name.
 
 == Grant the roles access to models

@@ -15,16 +15,18 @@ import org.junit.Test;
 
 import net.enilink.commons.util.Pair;
 import net.enilink.komma.core.IGraph;
+import net.enilink.komma.core.ILiteral;
 import net.enilink.komma.core.IStatement;
 import net.enilink.komma.core.LinkedHashGraph;
 import net.enilink.komma.core.visitor.IDataVisitor;
 import net.enilink.komma.model.ModelUtil;
+import net.enilink.platform.core.ConfigVocabulary;
 import net.enilink.platform.core.jaas.LoginConfiguration;
 
 /**
- * Checks the login configuration of the platform configurations that Pod ships.
+ * Checks the platform configurations that Pod ships.
  */
-public class LoginConfigurationFilesTest {
+public class PlatformConfigurationFilesTest {
 	static final List<Path> FILES = List.of(
 			Path.of("../../configurations/default.ttl"),
 			Path.of("../../configurations/default-with-search.ttl"),
@@ -69,6 +71,16 @@ public class LoginConfigurationFilesTest {
 					options.get("net.enilink.platform.core.jaas.DelegatingLoginModule.module"));
 			Assert.assertEquals("Login with name and password needs the standalone mode: " + file, "standalone",
 					options.get("mode"));
+		}
+	}
+
+	@Test
+	public void testQueryTimeout() throws Exception {
+		for (Path file : FILES) {
+			Object timeout = read(file).filter(ConfigVocabulary.NAMESPACE_URI, ConfigVocabulary.QUERY_TIMEOUT, null)
+					.objectValue();
+			Assert.assertTrue("No query timeout in the namespace of eniLINK: " + file, timeout instanceof ILiteral);
+			Assert.assertTrue(file.toString(), Long.parseLong(((ILiteral) timeout).getLabel()) > 0);
 		}
 	}
 

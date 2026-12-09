@@ -6,7 +6,7 @@
 @prefix group: <enilink:group:> .
 @prefix auth: <http://enilink.net/vocab/auth#> .
 @prefix foaf: <http://xmlns.com/foaf/0.1/> .
-@prefix config: <enilink:config/> .
+@prefix config: <tag:enilink.net,2026:config/> .
 
 # set query timeout to 60 seconds
 config: config:queryTimeout 60000 .
@@ -33,22 +33,21 @@ group:Administrators foaf:member user:admin .
 #	models:repository <workspace:/data/> .
 
 # Login methods of the browser and OAuth bearer tokens, see "Login" in the configuration reference
-@prefix cfg: <tag:enilink.net,2026:config/> .
 @prefix opt: <tag:enilink.net,2026:config/option/> .
 
-cfg:login
-	# cfg:login.bearer <#bearer> ;
-	cfg:login.method <#pod> .
+config:login
+	# config:login.bearer <#bearer> ;
+	config:login.method <#pod> .
 
-<#pod> cfg:login.name "LinkedFactory-POD" ; rdfs:label "LinkedFactory-POD" ;
-	cfg:login.modules ( [ cfg:module.name "enilink" ; opt:mode "standalone" ] ) .
+<#pod> config:login.name "LinkedFactory-POD" ; rdfs:label "LinkedFactory-POD" ;
+	config:login.modules ( [ config:module.name "enilink" ; opt:mode "standalone" ] ) .
 
 # Accept OAuth access tokens of an identity provider, see the how-to
 # "Accept OAuth tokens from an identity provider" in the documentation.
 #
-# <#bearer> cfg:login.name "Bearer" ;
-# 	cfg:login.modules ( [
-# 		cfg:module.name "oidc" ;
+# <#bearer> config:login.name "Bearer" ;
+# 	config:login.modules ( [
+# 		config:module.name "oidc" ;
 # 		opt:jwksUrl "https://login.microsoftonline.com/<tenant-id>/discovery/v2.0/keys" ;
 # 		opt:issuer "https://login.microsoftonline.com/<tenant-id>/v2.0" ;
 # 		opt:audience "<application ID of Pod>" ;
