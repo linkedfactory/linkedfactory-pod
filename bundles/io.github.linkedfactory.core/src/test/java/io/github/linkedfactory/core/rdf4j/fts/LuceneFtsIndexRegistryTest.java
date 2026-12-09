@@ -100,6 +100,60 @@ public class LuceneFtsIndexRegistryTest {
 	}
 
 	@Test
+	public void closeFailureKeepsTheEntryOutOfCirculationInsteadOfRacingTheWriteLock() throws Exception {
+		LuceneFtsIndex index = LuceneFtsIndexRegistry.getOrCreate(indexDir.toString());
+
+		// Force close() to fail partway through by pulling the underlying directory out from
+		// under it, without going through the registry: this simulates close() failing after
+		// only some of searcherManager/writer/directory have released their resources, which
+		// leaves whether the Lucene write lock was released genuinely unknown.
+		java.lang.reflect.Field directoryField = LuceneFtsIndex.class.getDeclaredField("directory");
+		directoryField.setAccessible(true);
+		((org.apache.lucene.store.Directory) directoryField.get(index)).close();
+
+		assertThrows(Exception.class, () -> LuceneFtsIndexRegistry.release(indexDir.toString()));
+
+		// A later acquisition must fail fast instead of hanging forever or silently opening a
+		// second writer on a directory whose lock may still be held by the failed close().
+		assertThrows(IOException.class, () -> LuceneFtsIndexRegistry.getOrCreate(indexDir.toString()));
+	}
+
+	@Test
+	public void releasingMoreTimesThanAcquiredIsASafeNoOpAndDoesNotDoubleCloseTheIndex() throws Exception {
+		LuceneFtsIndexRegistry.getOrCreate(indexDir.toString());
+		LuceneFtsIndexRegistry.release(indexDir.toString());
+		// Extra, unmatched releases must not re-trigger close() on an index that is already
+		// closing/closed: a double close() would surface here as an unexpected exception.
+		LuceneFtsIndexRegistry.release(indexDir.toString());
+		LuceneFtsIndexRegistry.release(indexDir.toString());
+
+		LuceneFtsIndex fresh = LuceneFtsIndexRegistry.getOrCreate(indexDir.toString());
+		fresh.commit();
+		LuceneFtsIndexRegistry.release(indexDir.toString());
+	}
+
+	@Test
+	public void referenceCountingHoldsAcrossInterleavedAcquireAndReleaseFromMultipleOwners() throws Exception {
+		LuceneFtsIndex first = LuceneFtsIndexRegistry.getOrCreate(indexDir.toString());
+		LuceneFtsIndex second = LuceneFtsIndexRegistry.getOrCreate(indexDir.toString());
+		LuceneFtsIndexRegistry.release(indexDir.toString());
+		LuceneFtsIndex third = LuceneFtsIndexRegistry.getOrCreate(indexDir.toString());
+		assertSame(first, second);
+		assertSame(first, third);
+
+		first.commit();
+		LuceneFtsIndexRegistry.release(indexDir.toString());
+		first.commit();
+
+		LuceneFtsIndexRegistry.release(indexDir.toString());
+		assertThrows(Exception.class, first::commit);
+
+		LuceneFtsIndex fresh = LuceneFtsIndexRegistry.getOrCreate(indexDir.toString());
+		assertNotSame(first, fresh);
+		LuceneFtsIndexRegistry.release(indexDir.toString());
+	}
+
+	@Test
 	public void differentSymbolicLinksToTheSamePhysicalDirectoryShareOneRegistryEntry() throws IOException {
 		Path real = indexDir.resolve("real");
 		Files.createDirectories(real);
