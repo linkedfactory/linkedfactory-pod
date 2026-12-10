@@ -24,6 +24,7 @@ public class FtsSailConfigTest {
 		config.setIndexDir("/var/lib/fts-lucene-index");
 		config.setDefaultLimit(25);
 		config.setRequestTimeoutMillis(120_000);
+		config.setDeliveryMode("sync");
 
 		Model model = new LinkedHashModel();
 		var implNode = config.export(model);
@@ -42,6 +43,36 @@ public class FtsSailConfigTest {
 		assertEquals("/var/lib/fts-lucene-index", parsed.getIndexDir());
 		assertEquals(25, parsed.getDefaultLimit());
 		assertEquals(120_000, parsed.getRequestTimeoutMillis());
+		assertEquals("sync", parsed.getDeliveryMode());
+	}
+
+	@Test
+	public void deliveryModeDefaultsToAsyncWhenNotConfigured() {
+		assertEquals("async", new FtsSailConfig().getDeliveryMode());
+	}
+
+	@Test
+	public void deliveryModeIsNormalizedToLowercaseRegardlessOfInputCase() {
+		FtsSailConfig config = new FtsSailConfig();
+		config.setDeliveryMode("SYNC");
+		assertEquals("sync", config.getDeliveryMode());
+	}
+
+	@Test(expected = IllegalArgumentException.class)
+	public void rejectsInvalidDeliveryMode() {
+		new FtsSailConfig().setDeliveryMode("synchronously");
+	}
+
+	@Test(expected = org.eclipse.rdf4j.sail.config.SailConfigException.class)
+	public void rejectsInvalidParsedDeliveryMode() {
+		FtsSailConfig config = new FtsSailConfig();
+		Model model = new LinkedHashModel();
+		var implNode = config.export(model);
+		var vf = org.eclipse.rdf4j.model.impl.SimpleValueFactory.getInstance();
+		var deliveryMode = vf.createIRI(FtsSailConfig.CONFIG_NS, "deliveryMode");
+		model.remove(implNode, deliveryMode, null);
+		model.add(implNode, deliveryMode, vf.createLiteral("synchronously"));
+		config.parse(model, implNode);
 	}
 
 	@Test

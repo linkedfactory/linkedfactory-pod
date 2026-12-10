@@ -158,6 +158,65 @@ public class FtsIndexUpdateStrategyFactoryTest {
 		}
 	}
 
+	@Test
+	public void synchronousDeliveryIsRejectedForNonLuceneBackendsRatherThanSilentlyFallingBackToAsync()
+			throws Exception {
+		FtsSailConfig config = new FtsSailConfig();
+		config.setDeliveryMode("sync");
+		config.setOutboxDir(Path.of("target", "sync-rejection-outbox").toAbsolutePath().toString());
+		config.setStoreIdentity("sync-rejection-store");
+		try {
+			new FtsSailFactory().getSail(config);
+		} catch (org.eclipse.rdf4j.sail.config.SailConfigException expected) {
+			assertTrue(expected.getMessage().contains("fts:deliveryMode=sync is only supported for the lucene backend"));
+			return;
+		}
+		throw new AssertionError("Expected synchronous delivery with a non-lucene backend to be rejected");
+	}
+
+	@Test
+	public void synchronousDeliveryDoesNotRequireAnOutboxDirectoryOrStoreIdentity() throws Exception {
+		FtsSailConfig config = new FtsSailConfig();
+		config.setBackend("lucene");
+		config.setIndexDir(temporaryFolder.newFolder("sync-no-outbox-index").getAbsolutePath());
+		config.setDeliveryMode("sync");
+		FtsSail sail = (FtsSail) new FtsSailFactory().getSail(config);
+		assertNotNull(sail);
+	}
+
+	@Test
+	public void asynchronousDeliveryStillRequiresOutboxDirectoryAndStoreIdentity() throws Exception {
+		FtsSailConfig config = new FtsSailConfig();
+		config.setBackend("lucene");
+		config.setIndexDir(temporaryFolder.newFolder("async-requires-outbox-index").getAbsolutePath());
+		try {
+			new FtsSailFactory().getSail(config);
+		} catch (org.eclipse.rdf4j.sail.config.SailConfigException expected) {
+			assertTrue(expected.getMessage().contains("fts:outboxDir"));
+			return;
+		}
+		throw new AssertionError("Expected default (async) delivery without an outbox directory to be rejected");
+	}
+
+	@Test
+	public void sailFactoryUsesTheDirectCoordinatorFactoryWhenSynchronousDeliveryIsConfigured() throws Exception {
+		FtsSailConfig config = new FtsSailConfig();
+		config.setBackend("lucene");
+		config.setIndexDir(temporaryFolder.newFolder("sync-wiring-index").getAbsolutePath());
+		config.setDeliveryMode("sync");
+		FtsSail sail = (FtsSail) new FtsSailFactory().getSail(config);
+		sail.setBaseSail(new MemoryStore());
+		try {
+			sail.init();
+			java.lang.reflect.Field coordinatorField = FtsSail.class.getDeclaredField("updateCoordinator");
+			coordinatorField.setAccessible(true);
+			assertTrue(coordinatorField.get(sail)
+					instanceof io.github.linkedfactory.core.rdf4j.fts.DirectFtsIndexUpdateCoordinator);
+		} finally {
+			sail.shutDown();
+		}
+	}
+
 	private static FtsIndexUpdateStrategyFactory provider(String backendType) {
 		return new FtsIndexUpdateStrategyFactory() {
 			@Override
