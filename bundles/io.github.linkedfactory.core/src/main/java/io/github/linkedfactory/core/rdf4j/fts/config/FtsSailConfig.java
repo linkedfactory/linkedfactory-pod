@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 
@@ -32,6 +33,7 @@ public class FtsSailConfig extends AbstractDelegatingSailImplConfig {
 	private static final IRI EXCLUDED_MODELS = VF.createIRI(CONFIG_NS, "excludedModels");
 	private static final IRI INDEX_DIR = VF.createIRI(CONFIG_NS, "indexDir");
 	private static final IRI DEFAULT_LIMIT = VF.createIRI(CONFIG_NS, "defaultLimit");
+	private static final IRI DELIVERY_MODE = VF.createIRI(CONFIG_NS, "deliveryMode");
 
 	private String backend = "elastic";
 	private String endpoint;
@@ -44,6 +46,7 @@ public class FtsSailConfig extends AbstractDelegatingSailImplConfig {
 	private String indexDir;
 	private int defaultLimit = 100;
 	private int requestTimeoutMillis = HttpFtsSearchService.DEFAULT_REQUEST_TIMEOUT_MILLIS;
+	private String deliveryMode = "async";
 
 	public FtsSailConfig() {
 		super(FtsSailFactory.SAIL_TYPE);
@@ -170,6 +173,21 @@ public class FtsSailConfig extends AbstractDelegatingSailImplConfig {
 		this.defaultLimit = Math.max(defaultLimit, 1);
 	}
 
+	public String getDeliveryMode() {
+		return deliveryMode;
+	}
+
+	public void setDeliveryMode(String deliveryMode) {
+		if (deliveryMode == null || deliveryMode.isBlank()) {
+			return;
+		}
+		String normalized = deliveryMode.trim().toLowerCase(Locale.ROOT);
+		if (!"async".equals(normalized) && !"sync".equals(normalized)) {
+			throw new IllegalArgumentException("fts:deliveryMode must be 'async' or 'sync': " + deliveryMode);
+		}
+		this.deliveryMode = normalized;
+	}
+
 	@Override
 	public Resource export(Model model) {
 		Resource implNode = super.export(model);
@@ -202,6 +220,7 @@ public class FtsSailConfig extends AbstractDelegatingSailImplConfig {
 			model.add(implNode, INDEX_DIR, VF.createLiteral(indexDir));
 		}
 		model.add(implNode, DEFAULT_LIMIT, VF.createLiteral(defaultLimit));
+		model.add(implNode, DELIVERY_MODE, VF.createLiteral(deliveryMode));
 		return implNode;
 	}
 
@@ -270,6 +289,15 @@ public class FtsSailConfig extends AbstractDelegatingSailImplConfig {
 				defaultLimit = Math.max(defaultLimitLiteral.get().intValue(), 1);
 			} catch (IllegalArgumentException e) {
 				throw new SailConfigException("Invalid integer for fts:defaultLimit", e);
+			}
+		}
+
+		Optional<Literal> deliveryModeLiteral = Models.objectLiteral(model.filter(implNode, DELIVERY_MODE, null));
+		if (deliveryModeLiteral.isPresent()) {
+			try {
+				setDeliveryMode(deliveryModeLiteral.get().getLabel());
+			} catch (IllegalArgumentException e) {
+				throw new SailConfigException("Invalid fts:deliveryMode", e);
 			}
 		}
 	}

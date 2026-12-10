@@ -6,8 +6,9 @@ import java.util.Set;
  * Coordinates durable transaction handoff and ordered strategy delivery.
  * Implementations own WAL persistence, acknowledgement, retries, and recovery;
  * backend strategies only apply idempotent logical updates. Delivery policy is a
- * coordinator concern and may be asynchronous for remote indexes or synchronous
- * for local indexes.
+ * coordinator concern and may be asynchronous for remote indexes (see
+ * {@link FileFtsIndexUpdateCoordinator}) or synchronous for local indexes (see
+ * {@link DirectFtsIndexUpdateCoordinator}).
  */
 public interface FtsIndexUpdateCoordinator extends AutoCloseable {
 	CommitLock acquireCommitLock() throws Exception;
