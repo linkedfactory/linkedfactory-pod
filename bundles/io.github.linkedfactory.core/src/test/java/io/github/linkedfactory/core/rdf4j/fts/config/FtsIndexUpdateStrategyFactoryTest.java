@@ -91,6 +91,15 @@ public class FtsIndexUpdateStrategyFactoryTest {
 		new FtsSailFactory().getSail(config);
 	}
 
+	@Test(expected = org.eclipse.rdf4j.sail.config.SailConfigException.class)
+	public void luceneProviderOwnsIndexDirValidationAndHasNoDefault() throws Exception {
+		FtsSailConfig config = new FtsSailConfig();
+		config.setBackend("lucene");
+		config.setOutboxDir(Path.of("target", "lucene-test-outbox").toAbsolutePath().toString());
+		config.setStoreIdentity("lucene-test-store");
+		new FtsSailFactory().getSail(config);
+	}
+
 	@Test
 	public void osgiBundleProviderIsLoadedFromItsOwnDescriptorAndClassLoader() throws Exception {
 		String descriptor = "META-INF/services/" + FtsIndexUpdateStrategyFactory.class.getName();
@@ -108,8 +117,12 @@ public class FtsIndexUpdateStrategyFactoryTest {
 
 		FtsSailFactory.loadBundleProviders(bundle, discovered);
 
-		assertEquals(1, discovered.size());
-		assertEquals("elastic", discovered.values().iterator().next().backendType());
+		Set<String> backendTypes = new java.util.HashSet<>();
+		for (FtsIndexUpdateStrategyFactory provider : discovered.values()) {
+			backendTypes.add(provider.backendType());
+		}
+		assertTrue(backendTypes.contains("elastic"));
+		assertTrue(backendTypes.contains("lucene"));
 	}
 
 	@Test
