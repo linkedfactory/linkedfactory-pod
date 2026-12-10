@@ -4,6 +4,7 @@ import io.github.linkedfactory.core.rdf4j.fts.FtsSail;
 import io.github.linkedfactory.core.rdf4j.fts.FtsFederatedServiceConfig;
 import io.github.linkedfactory.core.rdf4j.fts.FtsIndexUpdateCoordinatorFactory;
 import io.github.linkedfactory.core.rdf4j.fts.FileFtsIndexUpdateCoordinatorFactory;
+import io.github.linkedfactory.core.rdf4j.fts.DirectFtsIndexUpdateCoordinatorFactory;
 import io.github.linkedfactory.core.rdf4j.fts.LuceneSearchBackendFactory;
 import org.eclipse.rdf4j.sail.Sail;
 import org.eclipse.rdf4j.sail.config.SailConfigException;
@@ -119,10 +120,6 @@ public class FtsSailFactory implements SailFactory {
 
 		FtsSail sail;
 		if (config instanceof FtsSailConfig ftsConfig) {
-			if (ftsConfig.getOutboxDir() == null || ftsConfig.getStoreIdentity() == null) {
-				throw new SailConfigException(
-						"FTS requires a persistent absolute fts:outboxDir and stable fts:storeIdentity");
-			}
 			String backendType = ftsConfig.getBackend().toLowerCase(java.util.Locale.ROOT);
 			FtsIndexUpdateStrategyFactory strategyFactory = strategyFactories.get(backendType);
 			if (strategyFactory == null) {
@@ -130,9 +127,22 @@ public class FtsSailFactory implements SailFactory {
 						+ ". Available strategies: " + strategyFactories.keySet());
 			}
 			boolean lucene = LuceneSearchBackendFactory.BACKEND_TYPE.equalsIgnoreCase(ftsConfig.getBackend());
+			boolean synchronousDelivery = "sync".equals(ftsConfig.getDeliveryMode());
+			if (synchronousDelivery && !lucene) {
+				throw new SailConfigException("fts:deliveryMode=sync is only supported for the lucene backend, not "
+						+ ftsConfig.getBackend());
+			}
+			if (!synchronousDelivery && (ftsConfig.getOutboxDir() == null || ftsConfig.getStoreIdentity() == null)) {
+				throw new SailConfigException(
+						"FTS requires a persistent absolute fts:outboxDir and stable fts:storeIdentity");
+			}
+			FtsIndexUpdateCoordinatorFactory effectiveCoordinatorFactory = synchronousDelivery
+					? new DirectFtsIndexUpdateCoordinatorFactory()
+					: coordinatorFactory;
 			String resolvedEndpoint = lucene ? ftsConfig.getIndexDir() : ftsConfig.getEndpoint();
+			Path outboxPath = ftsConfig.getOutboxDir() == null ? null : Path.of(ftsConfig.getOutboxDir());
 			sail = new FtsSail(strategyFactory.create(ftsConfig),
-					Path.of(ftsConfig.getOutboxDir()), ftsConfig.getStoreIdentity(),
+					outboxPath, ftsConfig.getStoreIdentity(),
 					new FtsFederatedServiceConfig(
 							ftsConfig.getBackend(),
 							resolvedEndpoint,
@@ -140,7 +150,7 @@ public class FtsSailFactory implements SailFactory {
 							ftsConfig.isFailOnError(),
 							ftsConfig.getDefaultLimit()),
 					Set.copyOf(ftsConfig.getExcludedModels()),
-					coordinatorFactory);
+					effectiveCoordinatorFactory);
 		} else {
 			throw new SailConfigException(
 					"Unsupported FTS Sail configuration: " + config.getClass().getName());
