@@ -43,16 +43,20 @@ Namespace: `http://linkedfactory.github.io/config/sail/fts#`
 |Timeout for indexing requests in milliseconds. Must be positive.
 
 |`fts:outboxDir`
-|Required
-|Absolute path to a writable local directory on persistent storage. FTS startup fails if it is omitted. The outbox must survive restarts for crash recovery.
+|Required unless `fts:deliveryMode` is `"sync"`
+|Absolute path to a writable local directory on persistent storage. FTS startup fails if it is omitted, except under synchronous delivery, which keeps no outbox. The outbox must survive restarts for crash recovery.
 
 |`fts:storeIdentity`
-|Required
+|Required unless `fts:deliveryMode` is `"sync"`
 |Stable, non-empty identity for the store that owns this outbox. Keep it unchanged across restarts, and use a dedicated outbox directory for each store.
 
 |`fts:indexDir`
 |none
 |Directory for the embedded Lucene index. Required when `fts:backend` is `"lucene"`; not used otherwise. Must be writable; startup fails without it. Each repository needs its own `fts:indexDir`, since the Lucene index does not separate statements by repository.
+
+|`fts:deliveryMode`
+|`"async"`
+|Delivery policy for the embedded Lucene backend: `"async"` stages updates in the outbox for asynchronous delivery; `"sync"` applies each update directly inside the RDF commit, with immediate search visibility and no outbox, at the cost of crash-time recoverability (see the Lucene subsection under "Indexing"). `"sync"` is only valid when `fts:backend` is `"lucene"`; using it with another backend fails repository configuration during startup rather than silently falling back to `"async"`.
 
 |`fts:excludedModels`
 |none
@@ -186,6 +190,8 @@ Each entry's predicate IRI is the Lucene field that holds its value: literal ent
 The index tracks each entry's language tag and datatype internally so that literals with the same lexical value but a different language tag or datatype are not confused with each other when a statement is added or removed, but these are not separately searchable fields.
 
 This one-document-per-subject layout is a known, accepted scaling limitation: every statement added, removed, or changed on a subject rewrites that subject's whole document, so update latency grows with how many statements already exist on the subject. `FtsSubjectGrowthBenchmark` measures this cost as a single subject grows from 100 to 10,000 entries. Moving to a per-statement (or chunked) layout to remove this limitation is left for a future change, not this one.
+
+By default (`fts:deliveryMode` `"async"`), updates are staged in `fts:outboxDir` and applied by a background worker, same as the Elasticsearch backend; search results reflect a commit only after that worker has delivered it. With `fts:deliveryMode` `"sync"`, each update is applied directly inside the RDF commit instead: there is no outbox, no background worker, and no delay -- the statement is searchable by the time the commit call returns, and a slow commit naturally throttles further writes instead of queuing them. The trade-off is crash recovery: synchronous delivery keeps no durable record of an update once the RDF transaction has committed, so if the process crashes or is killed between that commit and the Lucene update being applied, startup detects the unresolved transaction and refuses to continue rather than silently resuming with a possibly inconsistent index. Recovering from that state is manual: confirm whether the update is already present in the Lucene index, then either remove the matching `urn:linkedfactory:fts:committed-transaction` journal triple from the RDF store, or rebuild the Lucene index from it.
 
 == Search-server protocol
 
