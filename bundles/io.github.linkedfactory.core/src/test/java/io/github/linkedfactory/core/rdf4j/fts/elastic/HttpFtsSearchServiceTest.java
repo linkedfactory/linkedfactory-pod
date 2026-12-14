@@ -183,6 +183,25 @@ public class HttpFtsSearchServiceTest {
 	}
 
 	@Test
+	public void applyingCommittedUpdateDoesNotTouchPreparedWalRecord() throws Exception {
+		Path outboxDir = newOutbox();
+		Path prepared = outboxDir.resolve("transaction-1.prepared");
+		Files.writeString(prepared, "existing WAL record");
+		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
+		Statement statement = vf.createStatement(vf.createIRI("urn:s"), vf.createIRI("urn:p"),
+				vf.createLiteral("value"));
+		try {
+			service.apply(new FtsIndexUpdate("transaction-1", 1,
+					List.of(new FtsIndexOperation.Statements(Set.of(statement), Set.of()))));
+			assertEquals("existing WAL record", Files.readString(prepared));
+			assertEquals(1, requests.get());
+			assertEquals(0, pendingCount(outboxDir));
+		} finally {
+			service.shutdown();
+		}
+	}
+
+	@Test
 	public void applyRetainsProgressWhenLaterOperationHasUncertainOutcome() throws Exception {
 		Path outboxDir = newOutbox();
 		deleteStatus = 503;

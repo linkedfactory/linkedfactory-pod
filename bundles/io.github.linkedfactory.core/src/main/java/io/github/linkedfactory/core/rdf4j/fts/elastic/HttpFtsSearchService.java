@@ -202,7 +202,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 			if (!tx.isEmpty()) {
 				TransactionState updateState = tx;
 				withOutboxLock(directory, () -> {
-					updateState.persist(directory, update.transactionId());
+					updateState.persistCommittedUpdate(directory, update.transactionId());
 					drainLocked(directory, true);
 				});
 			} else {
@@ -1282,6 +1282,24 @@ public class HttpFtsSearchService implements FtsSearchService {
 
 		boolean isEmpty() {
 			return empty;
+		}
+
+		void persistCommittedUpdate(Path outboxDir, String transactionId) {
+			if (transactionId == null || !transactionId.matches("[A-Za-z0-9._-]+")) {
+				throw new IllegalArgumentException("Invalid FTS transaction ID");
+			}
+			finishPayload();
+			try {
+				Files.createDirectories(outboxDir);
+				forceFile(file);
+				Path target = nextOutboxPath(outboxDir, transactionId);
+				Files.move(file, target, StandardCopyOption.ATOMIC_MOVE);
+				file = target;
+				persisted = true;
+				forceDirectory(outboxDir);
+			} catch (IOException e) {
+				throw new RuntimeException("Unable to persist committed FTS bulk payload", e);
+			}
 		}
 
 		Path persist(Path outboxDir, String transactionId) {
