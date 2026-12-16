@@ -145,21 +145,32 @@ public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoor
 
 	@Override
 	public void awaitTermination() throws Exception {
+		// Acquire commitLock only long enough to confirm no activate() is still in flight, then
+		// release it before waiting on journalCleanupExecutor: that wait can take a while (the
+		// cleanup task commits its own RDF transaction on the base sail), and holding commitLock
+		// for all of it would recreate the same AB-BA deadlock activate() avoids by not running
+		// cleanup inline -- a separate connection can be parked waiting for commitLock while
+		// holding the base sail's own commit lock that the cleanup task needs. close() is always
+		// called before awaitTermination() (see FtsSail#shutDown), so once this thread has held
+		// commitLock once, no later prepare() can ever succeed and no one will need commitLock again.
+		boolean shouldFinish;
 		commitLock.lockInterruptibly();
 		try {
-			if (strategyClosed.compareAndSet(false, true)) {
-				journalCleanupExecutor.shutdown();
-				if (!journalCleanupExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
-					logger.warn("FTS journal marker cleanup did not finish within the shutdown grace period; "
-							+ "any transaction whose marker removal is still pending will be reported as "
-							+ "unresolved by recover() on the next restart until removed manually");
-					journalCleanupExecutor.shutdownNow();
-				}
-				strategy.close();
-			}
+			shouldFinish = strategyClosed.compareAndSet(false, true);
 		} finally {
 			commitLock.unlock();
 		}
+		if (!shouldFinish) {
+			return;
+		}
+		journalCleanupExecutor.shutdown();
+		if (!journalCleanupExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+			logger.warn("FTS journal marker cleanup did not finish within the shutdown grace period; "
+					+ "any transaction whose marker removal is still pending will be reported as "
+					+ "unresolved by recover() on the next restart until removed manually");
+			journalCleanupExecutor.shutdownNow();
+		}
+		strategy.close();
 	}
 
 	private void ensureOpen() throws IOException {
