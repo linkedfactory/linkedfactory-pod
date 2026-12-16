@@ -2,6 +2,8 @@ package io.github.linkedfactory.core.rdf4j.fts;
 
 import io.github.linkedfactory.core.rdf4j.fts.config.FtsSailConfig;
 import io.github.linkedfactory.core.rdf4j.fts.config.FtsSailFactory;
+import org.eclipse.rdf4j.model.Statement;
+import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
@@ -13,6 +15,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -159,5 +162,50 @@ public class LuceneFtsSynchronousEndToEndTest {
 		assertEquals("every commit must be visible with none lost or duplicated",
 				committers, java.util.Set.copyOf(hits).size());
 		assertEquals(committers, hits.size());
+	}
+
+	/**
+	 * {@link FtsSearchService#rollback()} defaults to a no-op, and {@link LuceneFtsSearchService}
+	 * never overrides it, so a failed multi-operation update's already-applied writes stay
+	 * buffered in the shared {@code IndexWriter} and are flushed by the next unrelated, successful
+	 * {@code commit()} -- becoming visible even though the update that wrote them reported
+	 * failure. This is a pre-existing characteristic of {@link LuceneFtsSearchService}/
+	 * {@link LuceneFtsIndex} shared by the async coordinator too (neither coordinator overrides
+	 * rollback semantics), not something introduced by synchronous delivery; it is exercised
+	 * directly against the real search service here, bypassing the coordinator/Sail, because nothing
+	 * in the normal commit path can be made to fail a later operation within the same update on
+	 * demand. {@link DirectFtsIndexUpdateCoordinator#recover} already documents the applicable
+	 * manual remediation (confirm the index's actual contents, or rebuild it from the RDF store),
+	 * which covers this gap too.
+	 */
+	@Test
+	public void aFailedMultiOperationUpdateCanLeavePartialWritesThatBecomeVisibleAfterALaterSuccessfulCommit()
+			throws Exception {
+		Path rollbackIndexDir = Files.createTempDirectory("lucene-fts-rollback-gap-");
+		try (LuceneFtsIndex rollbackIndex = new LuceneFtsIndex(rollbackIndexDir)) {
+			LuceneFtsSearchService service = new LuceneFtsSearchService(rollbackIndex);
+			var vf = SimpleValueFactory.getInstance();
+			var graph = vf.createIRI("urn:graph:rollback-test");
+			Statement partiallyAppliedStatement = vf.createStatement(vf.createIRI("urn:rollback:leaked"),
+					vf.createIRI("urn:title"), vf.createLiteral("the quick brown fox"), graph);
+
+			try {
+				service.addRemoveStatements(Set.of(partiallyAppliedStatement), Set.of());
+				throw new RuntimeException("simulates a later operation in the same update failing, "
+						+ "as FtsSearchService#apply's loop would propagate before ever reaching commit()");
+			} catch (RuntimeException expected) {
+				service.rollback();
+			}
+
+			service.addRemoveStatements(Set.of(vf.createStatement(vf.createIRI("urn:rollback:unrelated"),
+					vf.createIRI("urn:title"), vf.createLiteral("the lazy dog"), graph)), Set.of());
+			service.commit();
+
+			LuceneFtsSearchBackend backend = new LuceneFtsSearchBackend(rollbackIndex);
+			var hits = backend.search(new FtsSearchRequest("fox", null, 10, null, false, null));
+			assertEquals("the failed update's write must not have been discarded by rollback(), and must "
+					+ "have been flushed into visibility by the later unrelated commit", 1, hits.size());
+			assertEquals(partiallyAppliedStatement.getSubject().stringValue(), hits.get(0).getIri());
+		}
 	}
 }
