@@ -13,6 +13,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
@@ -229,6 +230,86 @@ public class DirectFtsIndexUpdateCoordinatorTest {
 			committer.get(5, TimeUnit.SECONDS);
 
 			coordinator.awaitTermination();
+			assertEquals(1, strategy.closeCount.get());
+		} finally {
+			pool.shutdown();
+		}
+	}
+
+	@Test
+	public void awaitTerminationDoesNotHoldTheCommitLockWhileWaitingForASlowJournalCleanupTask() throws Exception {
+		CountDownLatch applyStarted = new CountDownLatch(1);
+		CountDownLatch releaseApply = new CountDownLatch(1);
+		CountDownLatch cleanupStarted = new CountDownLatch(1);
+		CountDownLatch releaseCleanup = new CountDownLatch(1);
+		RecordingStrategy strategy = blockingStrategy(applyStarted, releaseApply);
+		FtsIndexUpdateCoordinator.JournalCleaner slowCleaner = transactionId -> {
+			cleanupStarted.countDown();
+			// Simulates a cleanup task stuck waiting on the base sail's own commit lock -- the
+			// same thing that made activate() deadlock before it moved this call off commitLock
+			// (see JournalCleaner#remove / FtsSail#removeJournalMarker).
+			if (!releaseCleanup.await(10, TimeUnit.SECONDS)) {
+				throw new IllegalStateException("test did not release the cleanup task in time");
+			}
+		};
+		DirectFtsIndexUpdateCoordinator coordinator = new DirectFtsIndexUpdateCoordinator(strategy, slowCleaner);
+
+		ExecutorService pool = Executors.newFixedThreadPool(3);
+		try {
+			// Connection A: in flight, holding commitLock inside a blocking apply().
+			Future<?> connectionA = pool.submit(() -> {
+				commitThroughCoordinator(coordinator, "tx-1");
+				return null;
+			});
+			assertTrue("apply() should have started", applyStarted.await(5, TimeUnit.SECONDS));
+
+			// The terminator and a second connection both queue for commitLock while A still
+			// holds it, in that order, so the lock's FIFO queue guarantees the terminator is
+			// served first and the second connection observes exactly what a real shutdown would
+			// leave it waiting behind: whatever awaitTermination() does with the lock before this
+			// second connection gets its turn. The terminator is started (and so queues) before
+			// close() purely to pin that ordering -- awaitTermination() itself never checks
+			// whether close() ran, and FtsSail#shutDown() always calls close() first regardless.
+			Future<?> terminator = pool.submit(() -> {
+				coordinator.awaitTermination();
+				return null;
+			});
+			Thread.sleep(150); // let the terminator actually park on commitLock first
+
+			Future<?> connectionB = pool.submit(() -> {
+				FtsIndexUpdateCoordinator.CommitLock lock = coordinator.acquireCommitLock();
+				try {
+					lock.nextSequence();
+					coordinator.prepare("tx-2", 1, List.of());
+					fail("prepare() should have been rejected once the coordinator was closed");
+				} catch (IOException expected) {
+					// expected: close() ran while this connection was still queued for commitLock
+				} finally {
+					lock.close();
+				}
+				return null;
+			});
+			Thread.sleep(150); // let connection B park behind the terminator too
+
+			coordinator.close();
+
+			// Let connection A's apply() finish: activate() submits the cleanup task (which
+			// blocks on releaseCleanup) and releases commitLock, handing it to the terminator next.
+			releaseApply.countDown();
+			connectionA.get(5, TimeUnit.SECONDS);
+			assertTrue("cleanup task should have started", cleanupStarted.await(5, TimeUnit.SECONDS));
+
+			try {
+				connectionB.get(3, TimeUnit.SECONDS);
+			} catch (TimeoutException e) {
+				releaseCleanup.countDown();
+				fail("A connection queued behind the terminator for the FTS commit lock must not be "
+						+ "blocked behind awaitTermination()'s wait for a slow journal cleanup task");
+				return;
+			}
+
+			releaseCleanup.countDown();
+			terminator.get(15, TimeUnit.SECONDS);
 			assertEquals(1, strategy.closeCount.get());
 		} finally {
 			pool.shutdown();
