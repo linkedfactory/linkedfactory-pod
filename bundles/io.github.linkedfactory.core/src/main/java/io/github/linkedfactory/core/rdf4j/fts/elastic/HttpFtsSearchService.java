@@ -61,6 +61,17 @@ import java.util.concurrent.locks.ReentrantLock;
 
 public class HttpFtsSearchService implements FtsSearchService {
 	private static final Logger logger = LoggerFactory.getLogger(HttpFtsSearchService.class);
+	/**
+	 * Windows cannot open a directory as a {@link FileChannel} (the JDK surfaces this as an
+	 * {@link java.nio.file.AccessDeniedException}), so there is no portable way to fsync a
+	 * directory entry there; {@link #forceDirectory(Path)} skips the fsync on that platform
+	 * instead. Mirrors {@code FileFtsIndexUpdateCoordinator}'s identical, separately-discovered
+	 * fix for the same JDK/platform limitation.
+	 */
+	private static final boolean DIRECTORY_FSYNC_SUPPORTED =
+			!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
+	private static final java.util.concurrent.atomic.AtomicBoolean loggedDirectoryFsyncUnsupported =
+			new java.util.concurrent.atomic.AtomicBoolean();
 
 	private static final int MAX_ATTEMPTS = 3;
 	private static final long RETRY_BACKOFF_MILLIS = 100L;
@@ -577,6 +588,15 @@ public class HttpFtsSearchService implements FtsSearchService {
 	}
 
 	private static void forceDirectory(Path directory) throws IOException {
+		if (!DIRECTORY_FSYNC_SUPPORTED) {
+			if (!loggedDirectoryFsyncUnsupported.getAndSet(true)) {
+				logger.warn("Skipping directory-level fsync for the FTS outbox at {}: the JDK cannot open a "
+						+ "directory as a FileChannel on Windows (AccessDeniedException), so durability of "
+						+ "directory entries (e.g. after a rename or create) relies on NTFS's own journaling "
+						+ "instead of an explicit fsync. File-level fsync is unaffected.", directory);
+			}
+			return;
+		}
 		try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
 			channel.force(true);
 		}
@@ -793,9 +813,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 			channel.force(true);
 		}
 		Files.move(staging, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-		try (FileChannel directory = FileChannel.open(path.getParent(), StandardOpenOption.READ)) {
-			directory.force(true);
-		}
+		forceDirectory(path.getParent());
 	}
 
 	private IOException blocked(Path path) {

@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.CopyOption;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -50,6 +51,14 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 	private static final ObjectMapper MAPPER = new ObjectMapper();
 	private static final ConcurrentHashMap<Path, ReentrantLock> JVM_LOCKS = new ConcurrentHashMap<>();
 	private static final ConcurrentHashMap<Path, ReentrantLock> JVM_WORKER_LOCKS = new ConcurrentHashMap<>();
+	/**
+	 * Windows cannot open a directory as a {@link FileChannel} (the JDK surfaces this as an
+	 * {@link java.nio.file.AccessDeniedException}), so there is no portable way to fsync a
+	 * directory entry there; {@link #forceDirectory()} skips the fsync on that platform instead.
+	 */
+	private static final boolean DIRECTORY_FSYNC_SUPPORTED =
+			!System.getProperty("os.name", "").toLowerCase(java.util.Locale.ROOT).contains("win");
+	private static final AtomicBoolean loggedDirectoryFsyncUnsupported = new AtomicBoolean();
 
 	private final Path directory;
 	private final String storeIdentity;
@@ -422,6 +431,10 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 					}
 				} catch (NoSuchFileException ignored) {
 					// The worker may have acknowledged and removed this record during the snapshot.
+				} catch (AccessDeniedException ignored) {
+					// Same benign race as above, but on Windows: a concurrent rename/delete of this
+					// file by the worker can surface as AccessDeniedException instead of
+					// NoSuchFileException while the path is still visible in the directory listing.
 				}
 			}
 		}
@@ -535,7 +548,36 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 		}
 	}
 
+	/**
+	 * Wraps {@link #scanForNextPendingInOrder()} with a short, bounded retry for the benign race
+	 * where a concurrent {@code activate()} (.prepared -> .pending) or this worker's own earlier
+	 * commit (.pending -> .done) renames a just-listed file out from under the scan
+	 * (AccessDeniedException is how this same race can surface on Windows instead of
+	 * NoSuchFileException). A rename this fast resolves within microseconds, so a few quick
+	 * rescans avoid treating it as a genuine delivery failure -- which would otherwise cost the
+	 * exponential backoff below intended for real backend outages, even though nothing is
+	 * actually broken. Retrying here (rather than just returning null and relying on the rename
+	 * that caused the race to itself call signalWorker()) matters because that reliance is not
+	 * always safe: a one-off, low-traffic recovery with no further commits coming has no other
+	 * event left to retrigger the worker.
+	 */
 	private Path nextPendingInOrder() throws IOException {
+		for (int attempt = 0; attempt < 19; attempt++) {
+			try {
+				return scanForNextPendingInOrder();
+			} catch (NoSuchFileException | AccessDeniedException raced) {
+				try {
+					Thread.sleep(2);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					throw new IOException("Interrupted while rescanning the FTS outbox", e);
+				}
+			}
+		}
+		return scanForNextPendingInOrder();
+	}
+
+	private Path scanForNextPendingInOrder() throws IOException {
 		Path earliest = null;
 		long lowestSequence = Long.MAX_VALUE;
 		Set<Long> sequences = new java.util.HashSet<>();
@@ -959,6 +1001,15 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 	}
 
 	private void forceDirectory() throws IOException {
+		if (!DIRECTORY_FSYNC_SUPPORTED) {
+			if (!loggedDirectoryFsyncUnsupported.getAndSet(true)) {
+				logger.warn("Skipping directory-level fsync for the FTS outbox at {}: the JDK cannot open a "
+						+ "directory as a FileChannel on Windows (AccessDeniedException), so durability of "
+						+ "directory entries (e.g. after a rename or create) relies on NTFS's own journaling "
+						+ "instead of an explicit fsync. File-level fsync (forceFile) is unaffected.", directory);
+			}
+			return;
+		}
 		try (FileChannel channel = FileChannel.open(directory, StandardOpenOption.READ)) {
 			channel.force(true);
 		}
