@@ -1,0 +1,159 @@
+= FTS end-to-end benchmarks
+:description: Run and interpret the benchmarks that measure the complete FTS pipeline -- RDF commit through FtsSail/coordinator delivery to search visibility -- across backends and delivery strategies.
+
+Four classes under `io.github.linkedfactory.core.rdf4j.fts.benchmark` measure the full FTS pipeline rather than one layer of it, so Lucene vs. Elasticsearch and synchronous vs. asynchronous delivery (`fts:deliveryMode`, see xref:reference:full-text-search.adoc[]) can be compared the way a deployment actually experiences them.
+
+== Why these are separate from the existing FTS benchmarks
+
+None of the existing FTS benchmarks combine a real backend, a real `FtsSail`, and a real coordinator end to end:
+
+[cols="1,3",options="header"]
+|===
+|Benchmark |What it measures
+
+|`FtsBackendLifecycleBenchmark` (xref:development:fts-backends.adoc[])
+|Backend only: calls `FtsSearchService`/`FtsSearchBackend` directly (Lucene or Elasticsearch). No RDF, no `FtsSail`, no coordinator.
+
+|`FtsSailBenchmark`
+|The common `FtsSail`/coordinator layer only, against a fake, no-op search service. Measures WAL/coordinator overhead, not real backend indexing cost.
+
+|`FtsSubjectGrowthBenchmark`
+|Lucene-specific per-subject document-rewrite scaling as a single subject's statement count grows (see xref:reference:full-text-search.adoc[]'s note on the one-document-per-subject layout).
+
+|The four classes below
+|Real backend + real `FtsSail` + real coordinator (sync or async), end to end: commit-to-visibility latency, indexing throughput, concurrent write/search, WAL backlog and drain rate, and recovery timing.
+|===
+
+`FtsOutboxStatus` (`recordCount`, `pendingRecordCount`, `bytes`, `oldestAgeMillis`, `deliveryFailureCount`, `recoveryDurationMillis`, etc.) already exposes everything these benchmarks need for WAL backlog and recovery-timing metrics; none of them add new instrumentation.
+
+All four follow the repository's simpler, inline-`main()` JMH convention (like `FtsSailBenchmark`/`FtsSubjectGrowthBenchmark`), not the heavier `-Pjmh` profile `fts-backends.adoc` documents -- they only need JMH's own `-p variant=...`/`-p backend=...` params, not the profile's env-var-driven cross-product. Each JMH class has a `*BenchmarkTest.java` correctness smoke test (the `IdStoreBenchmarkTest` pattern) that exercises its setup/benchmark methods at a small scale under ordinary `mvn test`, so a broken benchmark is caught without a full JMH run.
+
+== What each class measures
+
+`FtsEndToEndDeliveryBenchmark` -- single writer, one real pipeline per `variant` (`lucene-sync`, `lucene-async`, `elastic-async`; sync is Lucene-only, so this is one combined parameter, not independent backend/mode axes):
+
+* `commitToVisibilityLatency` (`SampleTime`): commit one statement with a fresh random marker, then poll the real search backend until that exact statement is found. The one metric nothing else here measures end to end.
+* `indexingThroughput` (`Throughput`): the same commit without waiting for visibility -- directly comparable against `FtsBackendLifecycleBenchmark`'s backend-only throughput, isolating the coordinator/WAL overhead on top of raw backend cost.
+
+`FtsEndToEndConcurrencyBenchmark` -- JMH `@Group`/`@GroupThreads`: one thread group (`write`, 2 threads) commits new statements while another (`search`, 2 threads) repeatedly searches content seeded before measurement starts, so search results stay stable and decoupled from whether any individual concurrent write has become visible yet (that question is what `commitToVisibilityLatency` already answers). Same `variant` param. Answers "search latency under concurrent writes."
+
+`FtsOutboxDrainBenchmark` -- async only (`backend` = `lucene` or `elastic`; synchronous delivery keeps no WAL, so there is no backlog to measure -- a benchmark for it would trivially report zero). `SingleShotTime`: commits a fast burst of statements to build up a real backlog, then polls `FtsSail.getOutboxStatus()` until it drains back to zero, printing burst duration, peak backlog, drain duration, and `deliveryFailureCount()` alongside JMH's own score (JMH's `SingleShotTime` score is the combined burst+drain total; the printed line is what breaks that down, same convention as `KvinSustainedIngestionBenchmark.reportArchivals()`).
+
+`FtsRecoveryTimingBenchmark` -- not a JMH benchmark (crash/restart timing doesn't fit JMH's fork/warmup model); a JUnit test using the same `ProcessBuilder` + `Runtime.getRuntime().halt()` crash-worker pattern as `LuceneFtsCrashRecoveryTest`, but built to print timing rather than just assert correctness. Lucene-only, sync vs. async (backend choice is a separate axis already covered by existing correctness tests, not re-measured here):
+
+* Async: crashes a worker mid-backlog, then times `repository.init()`, reports the coordinator's own `recoveryDurationMillis()` (WAL validation/requeue under the commit lock during `init()`), and separately times the full wall-clock replay-to-drained duration after `init()` returns -- these are two different numbers because the coordinator's recovery call only validates and requeues the WAL; the backlog is actually re-applied afterward by the background worker.
+* Sync: crashes a worker right after a real Lucene write but before journal-marker cleanup, then times how long `repository.init()` takes to *throw*. Synchronous delivery keeps no WAL, so there is nothing to replay -- this is the cost of detecting and reporting the unresolved transaction, not a successful recovery (see `DirectFtsIndexUpdateCoordinator#recover`'s documented manual confirm-or-rebuild remediation).
+
+== A real bug these benchmarks found and fixed
+
+Building `FtsOutboxDrainBenchmark` surfaced two genuine, pre-existing defects in `FileFtsIndexUpdateCoordinator` -- not benchmark artifacts -- both fixed as part of this work:
+
+. **Windows cannot fsync a directory.** `forceDirectory()` (and the equivalent in `HttpFtsSearchService`) opened the WAL directory itself as a `FileChannel` to fsync it after a rename/create -- a POSIX-only capability. On Windows this throws `AccessDeniedException` every time a *fresh* outbox is created, which blocked every async-delivery test on a Windows machine, including already-merged ones (`LuceneFtsCrashRecoveryTest`, `FtsSailCrashRecoveryTest`, all 59 `HttpFtsSearchServiceTest` cases, `FtsSailConcurrentWritersTest`) -- confirmed by running them before this fix and seeing them fail identically. Fixed by skipping the directory fsync on Windows (logged once), since there is no portable JDK API for it there; file-level fsync is unaffected.
+. **A one-off directory-listing race was treated as a real delivery failure.** `nextPendingInOrder()` lists WAL files, then reads each one's sequence number; a concurrent `activate()` renaming a `.prepared` file to `.pending` between the listing and the read raised `NoSuchFileException` (or, on Windows, `AccessDeniedException`). `drain()` treated this exactly like a genuine backend outage, applying the same exponential backoff (up to 60s) meant for real failures -- which, under a fast write burst, made the worker stall for tens of seconds at a time despite nothing actually being broken. Fixed with a short, bounded in-place retry (up to ~40ms) inside `nextPendingInOrder()` for this specific race, falling back to the original failure/backoff path only if it genuinely does not resolve.
+
+Both were confirmed by running the existing, already-merged FTS test package before and after each fix: before, 7 failures/83 errors (two pre-existing, unrelated causes plus this one); after, the full `io.github.linkedfactory.core.rdf4j.fts.**` package (206 tests) shows only one pre-existing, unrelated failure (`FtsSailConfigTest`'s POSIX-path assertion, which fails on Windows regardless of any FTS code) and zero errors, verified stable across multiple repeated runs.
+
+== Run
+
+Use Java 21 and Maven. Elasticsearch is needed for the `elastic-async`/`elastic` cases; start it the same way xref:development:fts-backends.adoc[]'s backend benchmark does:
+
+[source,powershell]
+----
+docker run --name linkedfactory-fts-es -p 9200:9200 `
+  -e 'discovery.type=single-node' `
+  -e 'xpack.security.enabled=false' `
+  -e 'ES_JAVA_OPTS=-Xms1g -Xmx1g' `
+  docker.elastic.co/elasticsearch/elasticsearch:8.17.0
+----
+
+If that container already exists but is stopped, use `docker start linkedfactory-fts-es`. Confirm `http://localhost:9200` responds first. Set `FTS_BENCHMARK_ENDPOINT` if the instance is not at that address.
+
+From the repository root, compile and build the run classpath once:
+
+[source,sh]
+----
+mvn -pl bundles/io.github.linkedfactory.core -am test-compile
+mvn -pl bundles/io.github.linkedfactory.core -am dependency:build-classpath \
+  -Dmdep.includeScope=test -Dmdep.outputFile=target/benchmark-classpath.txt
+----
+
+Run the correctness smoke tests first (fast, no JMH, catches a broken benchmark before trusting any performance number from it):
+
+[source,sh]
+----
+mvn -pl bundles/io.github.linkedfactory.core -am test \
+  -Dtest='io.github.linkedfactory.core.rdf4j.fts.benchmark.FtsEndToEndDeliveryBenchmarkTest,io.github.linkedfactory.core.rdf4j.fts.benchmark.FtsEndToEndConcurrencyBenchmarkTest,io.github.linkedfactory.core.rdf4j.fts.benchmark.FtsOutboxDrainBenchmarkTest,io.github.linkedfactory.core.rdf4j.fts.benchmark.FtsRecoveryTimingBenchmark'
+----
+
+Then run a JMH class directly (Windows uses `;` as the classpath separator; POSIX shells use `:`):
+
+[source,powershell]
+----
+java -cp "target/test-classes;target/classes;$(Get-Content target/benchmark-classpath.txt)" `
+  io.github.linkedfactory.core.rdf4j.fts.benchmark.FtsEndToEndDeliveryBenchmark
+----
+
+Each class's default `@Warmup`/`@Measurement` settings keep a full run to one to a few minutes; `FtsOutboxDrainBenchmark` (`SingleShotTime`, 1 warmup + 3 measurement invocations per backend) is the slowest, since delivery applies one record at a time with a real backend commit per record, so draining a burst takes noticeably longer than writing it.
+
+== Example results
+
+Measured on an ASUS TUF Dash F15 (Intel Core i7-12650H, 10 cores/16 threads, 16 GB RAM), Windows 11, JDK 21.0.12, Elasticsearch 8.17.0 in Docker Desktop (WSL2 backend). These are single-machine, single-run numbers meant to show the *shape* of each trade-off, not a performance guarantee -- rerun on your own hardware before relying on absolute figures.
+
+`FtsEndToEndDeliveryBenchmark`:
+
+[cols="1,1,1,1",options="header"]
+|===
+|variant |indexingThroughput |commitToVisibilityLatency (mean) |commitToVisibilityLatency (p99)
+
+|lucene-sync |0.014 ops/ms (~14/s) |75.5 ms |148.4 ms
+|lucene-async |0.096 ops/ms (~96/s) |92.0 ms |182.2 ms
+|elastic-async |0.103 ops/ms (~103/s) |1005.1 ms |1011.9 ms
+|===
+
+Synchronous delivery's lower throughput is the direct cost of applying each Lucene write inline with the commit instead of queuing it; its visibility latency is nonetheless competitive with (slightly better than) async, since there is no WAL/worker hand-off to wait on. Elasticsearch's ~1 second visibility latency reflects its default one-second index refresh interval, not transport or coordinator overhead.
+
+`FtsEndToEndConcurrencyBenchmark` (`mixed` group, 2 writer + 2 searcher threads):
+
+[cols="1,1,1,1",options="header"]
+|===
+|variant |total ops/s |search ops/s |write ops/s
+
+|lucene-sync |14051 |14041 |10.5
+|lucene-async |12804 |12730 |74.0
+|elastic-async |189 |129 |59.9
+|===
+
+Search throughput dominates the combined score in every variant because `search()` just re-queries already-indexed seed content, while `write()` pays a full commit each time; lucene-sync's write throughput is visibly lower than lucene-async's because the synchronous coordinator holds the commit lock through the real Lucene write, serializing writers against the concurrent search load more directly than the async path's queue-and-return does.
+
+`FtsOutboxDrainBenchmark` (burst of 500 single-statement commits per invocation):
+
+[cols="1,1,1,1",options="header"]
+|===
+|backend |burst rate |peak backlog |drain rate
+
+|lucene |~86-102 records/s |~450-453 / 500 |~10-11 records/s
+|elastic |~89-96 records/s |~332-375 / 500 |~29-36 records/s
+|===
+
+Both backends accept new WAL records far faster than they can apply them to the real index -- delivery is one record at a time with a real backend commit per record (see the fix above), so a fast burst always leaves most of itself as backlog by the time writing stops, and draining takes several times longer than the burst itself. No delivery failures occurred in any run.
+
+`FtsRecoveryTimingBenchmark`:
+
+[source]
+----
+sync: repository.init() refused to resume after ~70-140 ms -- synchronous delivery keeps no
+WAL, so there is nothing to replay; this is the cost of detecting and reporting the
+unresolved transaction, not a successful recovery.
+async: repository.init() took ~230-245 ms (coordinator-reported recover() duration:
+~75-100 ms), backlog at init: ~180-200 records, full replay-to-drained took ~18.5-19.7 s
+after init returned
+----
+
+The gap between `recover()`'s own duration and the full replay-to-drained time is the same distinction `FileFtsIndexUpdateCoordinator#recover` makes: `init()` only validates and requeues the WAL under the commit lock; the background worker re-applies the backlog afterward, at the same per-record delivery rate `FtsOutboxDrainBenchmark` measures above.
+
+== Out of scope
+
+* *CPU/memory profiling*: use JMH's own `-prof gc` (or another `-prof`) instead of custom instrumentation.
+* *Fault-injection / retry-count benchmarks*: `FtsOutboxStatus.deliveryFailureCount()` is already the hook for this; none of these four classes inject synthetic backend failures.
+* *Full context/graph/property-count matrix*: already covered by `FtsSailBenchmark` and `FtsSubjectGrowthBenchmark`; not duplicated here.
+* *Recovery timing per backend*: synchronous delivery is Lucene-only by design (see xref:reference:full-text-search.adoc[]), so there is no sync/Elasticsearch case to measure; backend-specific recovery *correctness* (not timing) is already covered by `LuceneFtsCrashRecoveryTest` and `FtsSailCrashRecoveryTest`.
