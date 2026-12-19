@@ -174,9 +174,8 @@ public class LuceneFtsSynchronousEndToEndTest {
 	 * rollback semantics), not something introduced by synchronous delivery; it is exercised
 	 * directly against the real search service here, bypassing the coordinator/Sail, because nothing
 	 * in the normal commit path can be made to fail a later operation within the same update on
-	 * demand. {@link DirectFtsIndexUpdateCoordinator#recover} already documents the applicable
-	 * manual remediation (confirm the index's actual contents, or rebuild it from the RDF store),
-	 * which covers this gap too.
+	 * demand. With synchronous delivery, the failed update keeps its journal marker, so
+	 * {@link DirectFtsIndexUpdateCoordinator#recover} rebuilds the index on the next start.
 	 */
 	@Test
 	public void aFailedMultiOperationUpdateCanLeavePartialWritesThatBecomeVisibleAfterALaterSuccessfulCommit()

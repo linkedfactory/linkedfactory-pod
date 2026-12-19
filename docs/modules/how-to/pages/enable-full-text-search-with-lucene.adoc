@@ -79,8 +79,17 @@ fts:deliveryMode "sync" ;
 ----
 
 `fts:outboxDir` and `fts:storeIdentity` can be left out entirely under `"sync"`.
-Pick `"sync"` when immediate search visibility matters more than surviving a crash between the RDF commit and the Lucene update: unlike `"async"`, a process crash or kill in that window leaves Pod unable to start the repository again automatically, since there is no outbox to replay from.
-See the Lucene subsection of xref:reference:full-text-search.adoc[] for the full trade-off and how to recover manually if that happens.
+Pick `"sync"` when statements must be searchable as soon as a commit returns.
+Pick `"async"` when commits must return quickly, or when the store is so large that rebuilding the index after a crash takes too long.
+See the Lucene subsection of xref:reference:full-text-search.adoc[] for how each mode recovers from a crash.
+
+To change the delivery mode of an existing repository:
+
+. Wait until all updates are delivered, then stop Pod normally.
+. Change `fts:deliveryMode`.
+. Start Pod.
+
+Keep `fts:outboxDir` in the configuration when you change from `"async"` to `"sync"`: Pod then checks that no undelivered updates are left in it.
 
 == Restart Pod
 
