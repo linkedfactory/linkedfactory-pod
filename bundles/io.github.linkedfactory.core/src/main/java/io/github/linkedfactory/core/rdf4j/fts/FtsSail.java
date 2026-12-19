@@ -11,10 +11,14 @@ import org.eclipse.rdf4j.sail.helpers.NotifyingSailWrapper;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
+import java.util.NoSuchElementException;
 import java.util.Set;
 
 public class FtsSail extends NotifyingSailWrapper {
+	private static final int REPLAY_BATCH_SIZE = 5000;
+
 	private final FtsIndexUpdateStrategy updateStrategy;
 	private final Path outboxDirectory;
 	private final String storeIdentity;
@@ -114,7 +118,17 @@ public class FtsSail extends NotifyingSailWrapper {
 			throw new SailException("FTS update coordinator is not initialized");
 		}
 		try {
-			coordinator.recover(this::readCommittedTransactionIds);
+			coordinator.recover(new FtsIndexUpdateCoordinator.CommittedTransactions() {
+				@Override
+				public Set<String> read() throws SailException {
+					return readCommittedTransactionIds();
+				}
+
+				@Override
+				public void replayStore(FtsIndexUpdateCoordinator.StoreReplayConsumer consumer) throws Exception {
+					FtsSail.this.replayStore(consumer);
+				}
+			});
 		} catch (Exception e) {
 			throw new SailException("Unable to recover committed FTS transactions", e);
 		}
@@ -142,6 +156,40 @@ public class FtsSail extends NotifyingSailWrapper {
 			throw new SailException("Unable to read FTS transaction journal", e);
 		}
 		return Collections.unmodifiableSet(committedTransactionIds);
+	}
+
+	private void replayStore(FtsIndexUpdateCoordinator.StoreReplayConsumer consumer) throws Exception {
+		try (SailConnection connection = getBaseSail().getConnection();
+				var statements = connection.getStatements(null, null, null, false)) {
+			Iterator<FtsIndexOperation> operations = new Iterator<>() {
+				private boolean cleared;
+
+				@Override
+				public boolean hasNext() {
+					return !cleared || statements.hasNext();
+				}
+
+				@Override
+				public FtsIndexOperation next() {
+					if (!cleared) {
+						cleared = true;
+						return new FtsIndexOperation.Clear();
+					}
+					if (!statements.hasNext()) {
+						throw new NoSuchElementException();
+					}
+					Set<Statement> batch = new LinkedHashSet<>();
+					while (batch.size() < REPLAY_BATCH_SIZE && statements.hasNext()) {
+						Statement statement = statements.next();
+						if (FtsSailConnection.isIndexedStatement(statement, excludedModels)) {
+							batch.add(statement);
+						}
+					}
+					return new FtsIndexOperation.Statements(batch, Set.of());
+				}
+			};
+			consumer.accept(() -> operations);
+		}
 	}
 
 	private void removeJournalMarker(String transactionId) throws SailException {

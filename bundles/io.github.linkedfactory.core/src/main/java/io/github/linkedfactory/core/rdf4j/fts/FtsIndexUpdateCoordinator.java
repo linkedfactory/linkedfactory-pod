@@ -41,6 +41,19 @@ public interface FtsIndexUpdateCoordinator extends AutoCloseable {
 	@FunctionalInterface
 	interface CommittedTransactions {
 		Set<String> read() throws Exception;
+
+		/**
+		 * Passes operations that rebuild the complete index from the RDF store to the consumer.
+		 * The operations can be iterated once and only while the consumer runs.
+		 */
+		default void replayStore(StoreReplayConsumer consumer) throws Exception {
+			throw new UnsupportedOperationException("The RDF store is not available for an index rebuild");
+		}
+	}
+
+	@FunctionalInterface
+	interface StoreReplayConsumer {
+		void accept(Iterable<FtsIndexOperation> operations) throws Exception;
 	}
 
 	interface CommitLock extends AutoCloseable {

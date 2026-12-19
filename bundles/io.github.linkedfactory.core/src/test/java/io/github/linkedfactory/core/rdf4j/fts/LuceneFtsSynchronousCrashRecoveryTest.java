@@ -14,19 +14,15 @@ import java.nio.file.Path;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 
 /**
- * Real-backend analogue of {@link DirectFtsCrashRecoveryTest} (which uses a fake strategy),
- * mirroring how {@link LuceneFtsCrashRecoveryTest} covers the async coordinator with a real
- * {@link LuceneFtsIndex}. Crashes the process right after Lucene applies an update but before the
- * coordinator's journal marker cleanup runs: this proves two things that the fake-strategy test
- * cannot: the real Lucene commit is durable across the kill, and {@link FtsSail#init()} still
- * refuses to resume on restart even though the update actually did make it into the index, since
- * the coordinator has no WAL and therefore no way to tell those two crash windows apart.
+ * Kills a process that uses the real {@link LuceneFtsIndex} with synchronous delivery and verifies
+ * the restart: an update that reached the Lucene index is recognised by the transaction ID stored
+ * in the Lucene commit, and a missing update makes {@link FtsSail#init()} rebuild the index.
  */
 public class LuceneFtsSynchronousCrashRecoveryTest {
 	private static final int CRASH_EXIT_CODE = 74;
@@ -35,13 +31,21 @@ public class LuceneFtsSynchronousCrashRecoveryTest {
 	public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
 	@Test
-	public void killingTheProcessRightAfterLuceneAppliesAnUpdateLeavesItDurableButRecoveryStillRefusesToResume()
-			throws Exception {
+	public void restartAfterACrashBehindTheLuceneCommitResumesWithoutARebuild() throws Exception {
+		assertEquals(0, crashAndCountUpdatesOnRestart(true));
+	}
+
+	@Test
+	public void restartAfterACrashBeforeTheLuceneCommitRebuildsTheIndex() throws Exception {
+		assertEquals(1, crashAndCountUpdatesOnRestart(false));
+	}
+
+	private int crashAndCountUpdatesOnRestart(boolean applyBeforeCrash) throws Exception {
 		Path root = temporaryFolder.newFolder().toPath();
 		Path rdfStore = root.resolve("rdf-store");
 		Path indexDir = root.resolve("lucene-index");
 
-		Process child = startCrashWorker(rdfStore, indexDir);
+		Process child = startCrashWorker(rdfStore, indexDir, applyBeforeCrash);
 		if (!child.waitFor(30, TimeUnit.SECONDS)) {
 			child.destroyForcibly();
 			assertTrue("Crash worker timed out", child.waitFor(10, TimeUnit.SECONDS));
@@ -49,43 +53,69 @@ public class LuceneFtsSynchronousCrashRecoveryTest {
 		String output = new String(child.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
 		assertEquals("Unexpected child exit:\n" + output, CRASH_EXIT_CODE, child.exitValue());
 
-		try (LuceneFtsIndex reopenedIndex = new LuceneFtsIndex(indexDir)) {
-			LuceneFtsSearchBackend backend = new LuceneFtsSearchBackend(reopenedIndex);
-			var hits = backend.search(new FtsSearchRequest("crash-recovery-direct-fox", null, 10, null, false, null));
-			assertEquals("The update applied before the crash must be durable in the real Lucene index "
-					+ "even though the coordinator never got to remove its journal marker", 1, hits.size());
-			assertEquals(statement().getSubject().stringValue(), hits.get(0).getIri());
-		}
-
-		try (LuceneFtsIndex reopenedIndex = new LuceneFtsIndex(indexDir)) {
-			LuceneFtsSearchService recoveredStrategy = new LuceneFtsSearchService(reopenedIndex);
-			FtsSail sail = new FtsSail(recoveredStrategy, null, null, FtsFederatedServiceConfig.defaults(),
+		AtomicInteger updates = new AtomicInteger();
+		try (LuceneFtsIndex index = new LuceneFtsIndex(indexDir)) {
+			LuceneFtsSearchService strategy = new LuceneFtsSearchService(index) {
+				@Override
+				public void apply(FtsIndexUpdate update) throws FtsIndexUpdateException {
+					updates.incrementAndGet();
+					super.apply(update);
+				}
+			};
+			FtsSail sail = new FtsSail(strategy, null, null, FtsFederatedServiceConfig.defaults(),
 					Set.of(), new DirectFtsIndexUpdateCoordinatorFactory());
 			sail.setBaseSail(new NativeStore(rdfStore.toFile()));
 			SailRepository repository = new SailRepository(sail);
+			repository.init();
 			try {
-				repository.init();
-				fail("Expected recovery to refuse to resume: synchronous delivery keeps no WAL, so the "
-						+ "coordinator cannot tell this crash window apart from one where Lucene never saw "
-						+ "the update at all, even though in this run it actually did.");
-			} catch (Exception expected) {
-				// Expected: see DirectFtsIndexUpdateCoordinator#recover.
+				var hits = new LuceneFtsSearchBackend(index)
+						.search(new FtsSearchRequest("crash-recovery-direct-fox", null, 10, null, false, null));
+				assertEquals(1, hits.size());
+				assertEquals(statement().getSubject().stringValue(), hits.get(0).getIri());
 			} finally {
-				try {
-					sail.getBaseSail().shutDown();
-				} catch (Exception ignored) {
+				repository.shutDown();
+			}
+		}
+		return updates.get();
+	}
+
+	@Test
+	public void interruptingTheCommittingThreadDoesNotCloseTheLuceneWriter() throws Exception {
+		Path indexDir = temporaryFolder.newFolder().toPath();
+		var values = SimpleValueFactory.getInstance();
+		try (LuceneFtsIndex index = new LuceneFtsIndex(indexDir)) {
+			DirectFtsIndexUpdateCoordinator coordinator = new DirectFtsIndexUpdateCoordinator(
+					new LuceneFtsSearchService(index), transactionId -> {
+					});
+			for (int i = 0; i < 2; i++) {
+				Statement added = values.createStatement(values.createIRI("urn:interrupted:" + i),
+						values.createIRI("urn:p"), values.createLiteral("fox"));
+				try (FtsIndexUpdateCoordinator.CommitLock lock = coordinator.acquireCommitLock()) {
+					coordinator.prepare("tx-" + i, lock.nextSequence(),
+							Set.of(new FtsIndexOperation.Statements(Set.of(added), Set.of())));
+					if (i == 0) {
+						Thread.currentThread().interrupt();
+					}
+					coordinator.activate("tx-" + i);
+					assertEquals("the interrupt must be preserved for the caller", i == 0, Thread.interrupted());
+				} finally {
+					Thread.interrupted();
 				}
 			}
+			assertEquals(2, new LuceneFtsSearchBackend(index)
+					.search(new FtsSearchRequest("fox", null, 10, null, false, null)).size());
+			coordinator.close();
+			coordinator.awaitTermination();
 		}
 	}
 
-	private Process startCrashWorker(Path rdfStore, Path indexDir) throws IOException {
+	private Process startCrashWorker(Path rdfStore, Path indexDir, boolean applyBeforeCrash) throws IOException {
 		String classPath = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
 		ProcessBuilder builder = new ProcessBuilder(
 				Path.of(System.getProperty("java.home"), "bin", "java").toString(),
 				"--enable-native-access=ALL-UNNAMED", "--add-modules=jdk.incubator.vector",
 				"-cp", classPath, CrashWorker.class.getName(),
-				rdfStore.toString(), indexDir.toString());
+				rdfStore.toString(), indexDir.toString(), Boolean.toString(applyBeforeCrash));
 		builder.redirectErrorStream(true);
 		return builder.start();
 	}
@@ -104,15 +134,21 @@ public class LuceneFtsSynchronousCrashRecoveryTest {
 		public static void main(String[] args) throws Exception {
 			Path rdfStore = Path.of(args[0]);
 			Path indexDir = Path.of(args[1]);
+			boolean applyBeforeCrash = Boolean.parseBoolean(args[2]);
 			CountDownLatch keepAlive = new CountDownLatch(1);
 
 			LuceneFtsIndex index = new LuceneFtsIndex(indexDir);
-			LuceneFtsSearchService delegate = new LuceneFtsSearchService(index);
-			FtsIndexUpdateStrategy strategy = update -> {
-				try {
-					delegate.apply(update);
-				} finally {
-					Runtime.getRuntime().halt(CRASH_EXIT_CODE);
+			LuceneFtsSearchService strategy = new LuceneFtsSearchService(index) {
+				@Override
+				public void apply(FtsIndexUpdate update, Set<String> appliedTransactions)
+						throws FtsIndexUpdateException {
+					try {
+						if (applyBeforeCrash) {
+							super.apply(update, appliedTransactions);
+						}
+					} finally {
+						Runtime.getRuntime().halt(CRASH_EXIT_CODE);
+					}
 				}
 			};
 

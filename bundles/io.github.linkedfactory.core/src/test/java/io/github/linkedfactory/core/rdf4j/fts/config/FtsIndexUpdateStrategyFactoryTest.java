@@ -217,6 +217,26 @@ public class FtsIndexUpdateStrategyFactoryTest {
 		}
 	}
 
+	@Test
+	public void synchronousDeliveryRejectsAnOutboxWithUndeliveredUpdates() throws Exception {
+		Path outbox = temporaryFolder.newFolder("undelivered-outbox").toPath();
+		FtsSailConfig config = new FtsSailConfig();
+		config.setBackend("lucene");
+		config.setIndexDir(temporaryFolder.newFolder("undelivered-index").getAbsolutePath());
+		config.setOutboxDir(outbox.toString());
+		config.setDeliveryMode("sync");
+		Path pending = java.nio.file.Files.createFile(outbox.resolve("00000000000000000001-tx.pending"));
+		try {
+			new FtsSailFactory().getSail(config);
+			throw new AssertionError("Expected undelivered updates to be rejected");
+		} catch (org.eclipse.rdf4j.sail.config.SailConfigException expected) {
+			assertTrue(expected.getMessage().contains("undelivered updates"));
+		}
+
+		java.nio.file.Files.delete(pending);
+		assertNotNull(new FtsSailFactory().getSail(config));
+	}
+
 	private static FtsIndexUpdateStrategyFactory provider(String backendType) {
 		return new FtsIndexUpdateStrategyFactory() {
 			@Override

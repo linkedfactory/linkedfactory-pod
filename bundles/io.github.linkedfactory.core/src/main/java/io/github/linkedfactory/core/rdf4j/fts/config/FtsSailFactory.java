@@ -18,6 +18,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -136,6 +137,9 @@ public class FtsSailFactory implements SailFactory {
 				throw new SailConfigException(
 						"FTS requires a persistent absolute fts:outboxDir and stable fts:storeIdentity");
 			}
+			if (synchronousDelivery && ftsConfig.getOutboxDir() != null) {
+				rejectUndeliveredUpdates(Path.of(ftsConfig.getOutboxDir()));
+			}
 			FtsIndexUpdateCoordinatorFactory effectiveCoordinatorFactory = synchronousDelivery
 					? new DirectFtsIndexUpdateCoordinatorFactory()
 					: coordinatorFactory;
@@ -156,5 +160,20 @@ public class FtsSailFactory implements SailFactory {
 					"Unsupported FTS Sail configuration: " + config.getClass().getName());
 		}
 		return sail;
+	}
+
+	private static void rejectUndeliveredUpdates(Path outboxDirectory) throws SailConfigException {
+		if (!Files.isDirectory(outboxDirectory)) {
+			return;
+		}
+		try (var records = Files.newDirectoryStream(outboxDirectory, "*.{prepared,pending,done}")) {
+			if (records.iterator().hasNext()) {
+				throw new SailConfigException("fts:deliveryMode=sync cannot be used while fts:outboxDir contains "
+						+ "undelivered updates: " + outboxDirectory + ". Start with fts:deliveryMode=async until "
+						+ "the updates are delivered, then switch to sync.");
+			}
+		} catch (IOException e) {
+			throw new SailConfigException("Unable to inspect fts:outboxDir: " + outboxDirectory, e);
+		}
 	}
 }
