@@ -13,6 +13,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.StreamSupport;
 
 public class LuceneFtsSearchService implements FtsSearchService {
 	private final LuceneFtsIndex index;
@@ -78,6 +79,30 @@ public class LuceneFtsSearchService implements FtsSearchService {
 		} finally {
 			transactionsToRecord = null;
 		}
+	}
+
+	@Override
+	public boolean supportsBatches() {
+		return true;
+	}
+
+	/** Applies all updates with one Lucene commit, whose fsyncs dominate the cost of small updates. */
+	@Override
+	public void applyBatch(List<FtsIndexUpdate> updates) throws FtsIndexUpdateException {
+		if (updates.isEmpty()) {
+			return;
+		}
+		if (updates.size() == 1) {
+			apply(updates.get(0));
+			return;
+		}
+		FtsIndexUpdate first = updates.get(0);
+		FtsIndexUpdate last = updates.get(updates.size() - 1);
+		// Each update's operations are opened only when the previous update has been consumed.
+		Iterable<FtsIndexOperation> operations = () -> updates.stream()
+				.flatMap(update -> StreamSupport.stream(update.operations().spliterator(), false))
+				.iterator();
+		apply(new FtsIndexUpdate(first.transactionId() + ".." + last.transactionId(), last.sequence(), operations));
 	}
 
 	@Override

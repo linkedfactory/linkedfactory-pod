@@ -93,7 +93,7 @@ java -cp "target/test-classes;target/classes;$(Get-Content target/benchmark-clas
   io.github.linkedfactory.core.rdf4j.fts.benchmark.FtsEndToEndDeliveryBenchmark
 ----
 
-Each class's default `@Warmup`/`@Measurement` settings keep a full run to one to a few minutes; `FtsOutboxDrainBenchmark` (`SingleShotTime`, 1 warmup + 3 measurement invocations per backend) is the slowest, since delivery applies one record at a time with a real backend commit per record, so draining a burst takes noticeably longer than writing it.
+Each class's default `@Warmup`/`@Measurement` settings keep a full run to one to a few minutes; `FtsOutboxDrainBenchmark` (`SingleShotTime`, 1 warmup + 3 measurement invocations per backend) is the slowest, since it writes 500 separate commits per invocation and, with Elasticsearch, delivery applies one record at a time, so draining a burst takes noticeably longer than writing it.
 
 == Example results
 
@@ -135,7 +135,17 @@ Search throughput dominates the combined score in every variant because `search(
 |elastic |~89-96 records/s |~332-375 / 500 |~29-36 records/s
 |===
 
-Both backends accept new WAL records far faster than they can apply them to the real index -- delivery is one record at a time with a real backend commit per record (see the fix above), so a fast burst always leaves most of itself as backlog by the time writing stops, and draining takes several times longer than the burst itself. No delivery failures occurred in any run.
+These numbers were measured when both backends applied one record at a time with a real backend commit per record. A fast burst then left most of itself as backlog by the time writing stopped, and draining took several times longer than the burst itself. This still applies to Elasticsearch. No delivery failures occurred in any run.
+
+The worker now applies waiting records to Lucene in batches with one Lucene commit per batch. Before and after this change, on a Linux virtual machine with a slow disk (JDK 25, 3 measurement iterations), so do not compare these numbers with the table above:
+
+[cols="1,1,1,1",options="header"]
+|===
+|Lucene delivery |burst duration |peak backlog |drain time after the burst
+
+|one commit per record |~31-33 s |~349-354 / 500 |~54-55 s
+|one commit per batch |~36-37 s |~8-10 / 500 |~0.4-0.7 s
+|===
 
 `FtsRecoveryTimingBenchmark`:
 
