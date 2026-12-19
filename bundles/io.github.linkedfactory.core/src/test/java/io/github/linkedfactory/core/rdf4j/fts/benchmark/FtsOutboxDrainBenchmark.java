@@ -62,8 +62,8 @@ import java.util.concurrent.TimeUnit;
 @BenchmarkMode(Mode.SingleShotTime)
 @OutputTimeUnit(TimeUnit.MILLISECONDS)
 public class FtsOutboxDrainBenchmark {
-	// Delivery applies one record at a time with a real backend commit per record (see
-	// FileFtsIndexUpdateCoordinator#drain), so a burst drains far slower than it is written;
+	// Elasticsearch delivery applies one record at a time (see FileFtsIndexUpdateCoordinator#drain;
+	// only Lucene batches waiting records), so its burst drains far slower than it is written;
 	// kept small enough that a run still finishes in a reasonable time on a real backend.
 	private static final int BURST_SIZE = 500;
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
