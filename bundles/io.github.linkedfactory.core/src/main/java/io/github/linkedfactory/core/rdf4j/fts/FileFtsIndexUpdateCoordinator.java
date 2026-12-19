@@ -28,6 +28,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -51,6 +52,9 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 	private static final ObjectMapper MAPPER = new ObjectMapper();
 	private static final ConcurrentHashMap<Path, ReentrantLock> JVM_LOCKS = new ConcurrentHashMap<>();
 	private static final ConcurrentHashMap<Path, ReentrantLock> JVM_WORKER_LOCKS = new ConcurrentHashMap<>();
+	/** Limits how long updates stay unsearchable and how much work a failure or shutdown repeats. */
+	private static final int MAX_BATCH_RECORDS = 256;
+	private static final long MAX_BATCH_BYTES = 8L * 1024 * 1024;
 	/**
 	 * Windows cannot open a directory as a {@link FileChannel} (the JDK surfaces this as an
 	 * {@link java.nio.file.AccessDeniedException}), so there is no portable way to fsync a
@@ -466,7 +470,7 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 				workerScheduled.set(false);
 				if (started && !closed) {
 					try {
-						if (nextPendingInOrder() != null) {
+						if (!nextDeliverableInOrder(1).isEmpty()) {
 							signalWorker();
 						}
 					} catch (IOException e) {
@@ -492,34 +496,35 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 
 	private void drain() {
 		int retry = 0;
-		String transactionId = null;
-		long sequence = -1;
+		// After a failed batch, its records are delivered one by one, so that a record the backend
+		// rejects does not hold back the records before it.
+		int singleDeliveries = 0;
 		while (!closed) {
+			List<WalRecord> records = List.of();
 			try {
-				transactionId = null;
-				sequence = -1;
-				Path state = nextPendingInOrder();
-				if (state == null) {
+				records = nextDeliverableInOrder(
+						strategy.supportsBatches() && singleDeliveries == 0 ? MAX_BATCH_RECORDS : 1);
+				if (records.isEmpty()) {
 					return;
 				}
-				transactionId = transactionId(state);
-				sequence = readSequence(state);
-				if (state.getFileName().toString().endsWith(".done")) {
-					journalCleaner.remove(transactionId);
-					Files.deleteIfExists(state);
+				if (records.get(0).isDone()) {
+					for (WalRecord record : records) {
+						if (closed) {
+							break;
+						}
+						journalCleaner.remove(transactionId(record.path()));
+						Files.deleteIfExists(record.path());
+					}
 				} else {
-					logger.debug("Applying FTS update store={} transaction={} sequence={}",
-							storeIdentity, transactionId, sequence);
-					strategy.apply(readUpdate(state));
-					lastSuccessfulDeliveryMillis = System.currentTimeMillis();
-					lastFailure = null;
-					Path done = state.resolveSibling(state.getFileName().toString().replace(".pending", ".done"));
-					fileMove.move(state, done, StandardCopyOption.ATOMIC_MOVE);
-					forceDirectory();
+					deliver(records);
+					singleDeliveries = Math.max(0, singleDeliveries - 1);
 				}
 				forceDirectory();
 				retry = 0;
 			} catch (Exception e) {
+				if (records.size() > 1 && !records.get(0).isDone()) {
+					singleDeliveries = records.size();
+				}
 				retry = Math.min(retry + 1, 8);
 				deliveryFailureCount.incrementAndGet();
 				lastFailure = e.getMessage() == null ? e.getClass().getName() : e.getMessage();
@@ -529,14 +534,16 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 				} catch (IOException statusError) {
 					e.addSuppressed(statusError);
 				}
+				String transactionId = records.isEmpty() ? null : transactionId(records.get(0).path());
+				long sequence = records.isEmpty() ? -1 : records.get(0).sequence();
 				if (retry == 1) {
 					logger.error("FTS outbox delivery failed; retaining ordered WAL and retrying. "
-									+ "store={} transaction={} sequence={} backlog={}",
-							storeIdentity, transactionId, sequence, status, e);
+									+ "store={} transaction={} sequence={} records={} backlog={}",
+							storeIdentity, transactionId, sequence, records.size(), status, e);
 				} else {
 					logger.warn("FTS outbox retry {} failed; later updates remain blocked. "
-									+ "store={} transaction={} sequence={} backlog={}: {}",
-							retry, storeIdentity, transactionId, sequence, status, e.getMessage());
+									+ "store={} transaction={} sequence={} records={} backlog={}: {}",
+							retry, storeIdentity, transactionId, sequence, records.size(), status, e.getMessage());
 				}
 				try {
 					Thread.sleep(Math.min(60_000L, 250L << retry));
@@ -548,8 +555,32 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 		}
 	}
 
+	private void deliver(List<WalRecord> records) throws Exception {
+		logger.debug("Applying FTS updates store={} firstSequence={} records={}",
+				storeIdentity, records.get(0).sequence(), records.size());
+		List<FtsIndexUpdate> updates = new ArrayList<>(records.size());
+		for (WalRecord record : records) {
+			updates.add(readUpdate(record.path()));
+		}
+		if (updates.size() == 1) {
+			strategy.apply(updates.get(0));
+		} else {
+			strategy.applyBatch(updates);
+		}
+		lastSuccessfulDeliveryMillis = System.currentTimeMillis();
+		lastFailure = null;
+		// Renaming in order keeps the remaining pending records a suffix of the batch. Replaying
+		// that suffix after a crash is safe because the last operation on a statement wins.
+		for (WalRecord record : records) {
+			Path pending = record.path();
+			Path done = pending.resolveSibling(pending.getFileName().toString().replace(".pending", ".done"));
+			fileMove.move(pending, done, StandardCopyOption.ATOMIC_MOVE);
+		}
+	}
+
 	/**
-	 * Wraps {@link #scanForNextPendingInOrder()} with a short, bounded retry for the benign race
+	 * Returns the next consecutive records that are either all pending or all done.
+	 * Wraps {@link #scanForDeliverableInOrder(int)} with a short, bounded retry for the benign race
 	 * where a concurrent {@code activate()} (.prepared -> .pending) or this worker's own earlier
 	 * commit (.pending -> .done) renames a just-listed file out from under the scan
 	 * (AccessDeniedException is how this same race can surface on Windows instead of
@@ -561,10 +592,10 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 	 * always safe: a one-off, low-traffic recovery with no further commits coming has no other
 	 * event left to retrigger the worker.
 	 */
-	private Path nextPendingInOrder() throws IOException {
+	private List<WalRecord> nextDeliverableInOrder(int maxRecords) throws IOException {
 		for (int attempt = 0; attempt < 19; attempt++) {
 			try {
-				return scanForNextPendingInOrder();
+				return scanForDeliverableInOrder(maxRecords);
 			} catch (NoSuchFileException | AccessDeniedException raced) {
 				try {
 					Thread.sleep(2);
@@ -574,12 +605,11 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 				}
 			}
 		}
-		return scanForNextPendingInOrder();
+		return scanForDeliverableInOrder(maxRecords);
 	}
 
-	private Path scanForNextPendingInOrder() throws IOException {
-		Path earliest = null;
-		long lowestSequence = Long.MAX_VALUE;
+	private List<WalRecord> scanForDeliverableInOrder(int maxRecords) throws IOException {
+		List<WalRecord> records = new ArrayList<>();
 		Set<Long> sequences = new java.util.HashSet<>();
 		try (var files = Files.list(directory)) {
 			var iterator = files.filter(path -> {
@@ -592,16 +622,30 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 				if (!sequences.add(sequence)) {
 					throw new IOException("Duplicate FTS WAL sequence " + sequence);
 				}
-				if (sequence < lowestSequence) {
-					earliest = state;
-					lowestSequence = sequence;
-				}
+				records.add(new WalRecord(state, sequence));
 			}
 		}
-		if (earliest == null || earliest.getFileName().toString().endsWith(".prepared")) {
-			return null;
+		records.sort(Comparator.comparingLong(WalRecord::sequence));
+		if (records.isEmpty() || records.get(0).state().equals(".prepared")) {
+			return List.of();
 		}
-		return earliest;
+		String state = records.get(0).state();
+		long bytes = Files.size(records.get(0).path());
+		int end = 1;
+		while (end < records.size() && end < maxRecords) {
+			WalRecord next = records.get(end);
+			// A missing sequence may belong to a record that was renamed while the directory was
+			// listed. Ending the group here leaves later records to the next scan.
+			if (!next.state().equals(state) || next.sequence() != records.get(end - 1).sequence() + 1) {
+				break;
+			}
+			bytes += Files.size(next.path());
+			if (bytes > MAX_BATCH_BYTES) {
+				break;
+			}
+			end++;
+		}
+		return List.copyOf(records.subList(0, end));
 	}
 
 	private FtsIndexUpdate readUpdate(Path path) throws IOException {
@@ -1071,6 +1115,17 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 			if (failure != null) {
 				throw failure;
 			}
+		}
+	}
+
+	private record WalRecord(Path path, long sequence) {
+		private String state() {
+			String name = path.getFileName().toString();
+			return name.substring(name.lastIndexOf('.'));
+		}
+
+		private boolean isDone() {
+			return state().equals(".done");
 		}
 	}
 
