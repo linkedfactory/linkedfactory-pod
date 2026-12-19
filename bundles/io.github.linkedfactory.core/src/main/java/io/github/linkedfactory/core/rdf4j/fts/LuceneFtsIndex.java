@@ -40,6 +40,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -110,15 +111,12 @@ public class LuceneFtsIndex implements AutoCloseable {
 		try (DirectoryReader reader = DirectoryReader.open(writer)) {
 			Map<String, List<FieldValue>> currentBySubject = readEntriesForSubjects(reader, chunkSet);
 			for (String subject : chunkSet) {
-				List<FieldValue> current = currentBySubject.getOrDefault(subject, new ArrayList<>());
-				List<FieldValue> toRemove = removed.getOrDefault(subject, List.of());
-				current.removeIf(toRemove::contains);
-				for (FieldValue entry : added.getOrDefault(subject, List.of())) {
-					if (!current.contains(entry)) {
-						current.add(entry);
-					}
-				}
-				writeDocument(subject, current);
+				// A subject can have many thousands of entries, so lookups must not scan them.
+				Set<FieldValue> entries = new LinkedHashSet<>(currentBySubject.getOrDefault(subject, List.of()));
+				// Not removeAll(): it would scan the list of removed values for every entry.
+				removed.getOrDefault(subject, List.of()).forEach(entries::remove);
+				entries.addAll(added.getOrDefault(subject, List.of()));
+				writeDocument(subject, entries);
 			}
 		}
 	}
@@ -296,7 +294,7 @@ public class LuceneFtsIndex implements AutoCloseable {
 		return result;
 	}
 
-	private void writeDocument(String subject, List<FieldValue> entries) throws IOException {
+	private void writeDocument(String subject, Collection<FieldValue> entries) throws IOException {
 		Term key = new Term(SUBJECT_FIELD, subject);
 		if (entries.isEmpty()) {
 			writer.deleteDocuments(key);
@@ -310,7 +308,7 @@ public class LuceneFtsIndex implements AutoCloseable {
 		}
 	}
 
-	private Document buildDocument(String subject, List<FieldValue> entries) {
+	private Document buildDocument(String subject, Collection<FieldValue> entries) {
 		Document doc = new Document();
 		doc.add(new StringField(SUBJECT_FIELD, subject, Field.Store.YES));
 		for (FieldValue entry : entries) {

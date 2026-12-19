@@ -18,6 +18,7 @@ import org.junit.Test;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -548,6 +549,34 @@ public class LuceneFtsIndexTest {
 			assertEquals("urn:item:" + i + " removal state after a batch spanning multiple internal chunks",
 					expected, searchBackend.search(new FtsSearchRequest("\"fox " + i + "\"", null, 10, null, false, null)).size());
 		}
+	}
+
+	/** With a quadratic comparison of old and new values, the first update alone takes about two minutes. */
+	@Test(timeout = 60_000)
+	public void addingAndRemovingManyValuesOfOneSubjectIsNotQuadratic() throws Exception {
+		IRI subject = vf.createIRI("urn:item:large");
+		IRI title = vf.createIRI("urn:title");
+		int count = 60_000;
+		Set<Statement> all = new LinkedHashSet<>();
+		Set<Statement> firstHalf = new LinkedHashSet<>();
+		for (int i = 0; i < count; i++) {
+			Statement statement = vf.createStatement(subject, title, vf.createLiteral("word" + i));
+			all.add(statement);
+			if (i < count / 2) {
+				firstHalf.add(statement);
+			}
+		}
+
+		commit(all, Set.of());
+		commit(Set.of(), firstHalf);
+
+		assertEquals(0, searchBackend.search(new FtsSearchRequest("word0", null, 10, null, false, null)).size());
+		assertEquals(0, searchBackend.search(
+				new FtsSearchRequest("word" + (count / 2 - 1), null, 10, null, false, null)).size());
+		assertEquals(1, searchBackend.search(
+				new FtsSearchRequest("word" + count / 2, null, 10, null, false, null)).size());
+		assertEquals(1, searchBackend.search(
+				new FtsSearchRequest("word" + (count - 1), null, 10, null, false, null)).size());
 	}
 
 	private void commit(Set<Statement> added, Set<Statement> removed) throws Exception {
