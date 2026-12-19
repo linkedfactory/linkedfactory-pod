@@ -1,6 +1,7 @@
 package io.github.linkedfactory.core.rdf4j.fts;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Set;
 
 public interface FtsIndexUpdateStrategy extends AutoCloseable {
@@ -20,6 +21,25 @@ public interface FtsIndexUpdateStrategy extends AutoCloseable {
 	 */
 	default void apply(FtsIndexUpdate update, Set<String> appliedTransactions) throws FtsIndexUpdateException {
 		apply(update);
+	}
+
+	/**
+	 * Returns whether {@link #applyBatch(List)} makes several updates durable at a lower cost
+	 * than applying each of them alone. Coordinators pass only single updates otherwise.
+	 */
+	default boolean supportsBatches() {
+		return false;
+	}
+
+	/**
+	 * Applies consecutive updates in the given order and returns after all of them are durable.
+	 * If it fails, any part of the batch may have been applied, and the coordinator delivers all
+	 * of its updates again.
+	 */
+	default void applyBatch(List<FtsIndexUpdate> updates) throws FtsIndexUpdateException {
+		for (FtsIndexUpdate update : updates) {
+			apply(update);
+		}
 	}
 
 	/** Returns the transaction IDs recorded with the last durable index content. */
