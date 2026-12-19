@@ -42,7 +42,7 @@ All four follow the repository's simpler, inline-`main()` JMH convention (like `
 `FtsRecoveryTimingBenchmark` -- not a JMH benchmark (crash/restart timing doesn't fit JMH's fork/warmup model); a JUnit test using the same `ProcessBuilder` + `Runtime.getRuntime().halt()` crash-worker pattern as `LuceneFtsCrashRecoveryTest`, but built to print timing rather than just assert correctness. Lucene-only, sync vs. async (backend choice is a separate axis already covered by existing correctness tests, not re-measured here):
 
 * Async: crashes a worker mid-backlog, then times `repository.init()`, reports the coordinator's own `recoveryDurationMillis()` (WAL validation/requeue under the commit lock during `init()`), and separately times the full wall-clock replay-to-drained duration after `init()` returns -- these are two different numbers because the coordinator's recovery call only validates and requeues the WAL; the backlog is actually re-applied afterward by the background worker.
-* Sync: crashes a worker right after a real Lucene write but before journal-marker cleanup, then times how long `repository.init()` takes to *throw*. Synchronous delivery keeps no WAL, so there is nothing to replay -- this is the cost of detecting and reporting the unresolved transaction, not a successful recovery (see `DirectFtsIndexUpdateCoordinator#recover`'s documented manual confirm-or-rebuild remediation).
+* Sync: crashes a worker after it has committed 10,000 statements to RDF but before they reach Lucene, then times `repository.init()`, which rebuilds the index from the RDF store. There is no backlog to drain afterwards.
 
 == A real bug these benchmarks found and fixed
 
@@ -141,13 +141,12 @@ Both backends accept new WAL records far faster than they can apply them to the 
 
 [source]
 ----
-sync: repository.init() refused to resume after ~70-140 ms -- synchronous delivery keeps no
-WAL, so there is nothing to replay; this is the cost of detecting and reporting the
-unresolved transaction, not a successful recovery.
 async: repository.init() took ~230-245 ms (coordinator-reported recover() duration:
 ~75-100 ms), backlog at init: ~180-200 records, full replay-to-drained took ~18.5-19.7 s
 after init returned
 ----
+
+For synchronous delivery, `repository.init()` including the rebuild of 10,000 statements took about 560-830 ms. This was measured on a different machine (Linux, JDK 25), so do not compare it directly with the asynchronous numbers above.
 
 The gap between `recover()`'s own duration and the full replay-to-drained time is the same distinction `FileFtsIndexUpdateCoordinator#recover` makes: `init()` only validates and requeues the WAL under the commit lock; the background worker re-applies the backlog afterward, at the same per-record delivery rate `FtsOutboxDrainBenchmark` measures above.
 

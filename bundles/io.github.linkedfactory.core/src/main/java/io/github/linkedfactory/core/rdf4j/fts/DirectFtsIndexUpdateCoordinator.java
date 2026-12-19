@@ -4,10 +4,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.LinkedHashSet;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -16,11 +21,12 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * WAL-free coordinator for embedded, local-only deployments: applies each FTS update to the
  * strategy synchronously inside {@link #activate}, before {@link FtsSailConnection#commit()}
- * returns, instead of durably staging it for an asynchronous worker. This trades the async
- * coordinator's crash-time redo capability for immediate search visibility and a simpler
- * execution model: a leftover RDF journal marker found by {@link #recover} after a crash cannot
- * be replayed (there is no durable record of the operations), so recovery fails loudly rather
- * than silently resuming with a possibly inconsistent index.
+ * returns, instead of durably staging it for an asynchronous worker.
+ * <p>
+ * The strategy records the IDs of applied transactions atomically with the index content, so
+ * {@link #recover} can tell a leftover RDF journal marker of an applied update from one whose
+ * update is missing. Missing updates cannot be replayed individually; the index is rebuilt from
+ * the RDF store instead.
  */
 public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordinator {
 	private static final Logger logger = LoggerFactory.getLogger(DirectFtsIndexUpdateCoordinator.class);
@@ -38,6 +44,16 @@ public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoor
 	// coordinator's background worker does.
 	private final ExecutorService journalCleanupExecutor = Executors.newSingleThreadExecutor(
 			r -> new Thread(r, "fts-direct-journal-cleanup"));
+	// Index writes never run on the committing thread: interrupting a thread during file I/O closes
+	// its FileChannel, which Lucene treats as a fatal error that closes the IndexWriter for good.
+	// This is a separate thread from the journal cleanup, which may block on the base sail.
+	private final ExecutorService deliveryExecutor = Executors.newSingleThreadExecutor(
+			r -> new Thread(r, "fts-direct-delivery"));
+	// Applied transactions whose journal marker may still exist. The strategy persists this set with
+	// every update, so a marker that outlives the process is recognised by recover().
+	private final Set<String> awaitingCleanup = ConcurrentHashMap.newKeySet();
+	// Transactions that are, or may be, committed in RDF but missing from the index.
+	private final Set<String> unresolved = ConcurrentHashMap.newKeySet();
 	private final AtomicLong sequenceCounter = new AtomicLong();
 	private final AtomicBoolean strategyClosed = new AtomicBoolean();
 	private volatile boolean closed;
@@ -62,13 +78,15 @@ public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoor
 
 	@Override
 	public void prepare(String transactionId, long sequence, Iterable<FtsIndexOperation> operations)
-			throws IOException {
+			throws Exception {
 		ensureOpen();
 		Objects.requireNonNull(transactionId, "transactionId");
 		if (preparedTransactionId != null) {
 			throw new IllegalStateException(
 					"A prepared FTS transaction is already staged: " + preparedTransactionId);
 		}
+		// Reject the transaction while RDF can still be rolled back.
+		strategy.ensureWritable();
 		preparedTransactionId = transactionId;
 		preparedSequence = sequence;
 		preparedOperations = operations;
@@ -76,33 +94,25 @@ public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoor
 
 	@Override
 	public void activate(String transactionId) throws Exception {
-		ensureOpen();
+		// Deliberately no ensureOpen(): RDF has already committed, so the update must be applied even
+		// if close() was called in the meantime. awaitTermination() waits for commitLock before it
+		// closes the strategy.
 		if (!transactionId.equals(preparedTransactionId)) {
 			throw new IllegalStateException("No matching prepared FTS transaction: " + transactionId);
 		}
 		try {
-			strategy.apply(new FtsIndexUpdate(transactionId, preparedSequence, preparedOperations));
-		} catch (Exception e) {
-			lastFailure = e.getMessage() == null ? e.getClass().getName() : e.getMessage();
+			applyAndRecord(new FtsIndexUpdate(transactionId, preparedSequence, preparedOperations),
+					Set.of(transactionId));
+		} catch (Exception | Error e) {
+			markUnresolved(transactionId, e.getMessage() == null ? e.getClass().getName() : e.getMessage());
 			throw e;
+		} finally {
+			clearPrepared();
 		}
-		preparedTransactionId = null;
-		preparedOperations = null;
-		lastSuccessfulDeliveryMillis = System.currentTimeMillis();
-		lastFailure = null;
-		// Only remove the journal marker after a confirmed successful apply: nothing else will
-		// ever clean it up for this coordinator, and a failed apply must leave it in place so a
-		// later recover() can detect the unresolved transaction. Submitted off-thread rather than
-		// called inline: see the journalCleanupExecutor field comment for why running it under
-		// commitLock would deadlock.
-		journalCleanupExecutor.execute(() -> {
-			try {
-				journalCleaner.remove(transactionId);
-			} catch (Exception e) {
-				logger.error("Unable to remove completed FTS transaction marker {}; it will be reported as "
-						+ "unresolved by recover() on the next restart until removed manually", transactionId, e);
-			}
-		});
+		if (unresolved.isEmpty()) {
+			lastFailure = null;
+		}
+		scheduleJournalCleanup();
 	}
 
 	@Override
@@ -110,21 +120,124 @@ public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoor
 		if (!transactionId.equals(preparedTransactionId)) {
 			throw new IllegalStateException("No matching prepared FTS transaction to roll back: " + transactionId);
 		}
-		preparedTransactionId = null;
-		preparedOperations = null;
+		clearPrepared();
 	}
 
 	@Override
 	public void recover(CommittedTransactions committedTransactions) throws Exception {
-		Set<String> outstanding = committedTransactions.read();
-		if (!outstanding.isEmpty()) {
-			throw new IOException("Synchronous FTS delivery keeps no WAL, so these RDF transactions "
-					+ "committed but whether their Lucene update was applied before an earlier crash or "
-					+ "shutdown cannot be determined: " + outstanding + ". Confirm manually whether each "
-					+ "update is already present in the Lucene index, then either remove the matching "
-					+ "urn:linkedfactory:fts:committed-transaction journal triple for that transaction, "
-					+ "or rebuild the index from the RDF store.");
+		commitLock.lockInterruptibly();
+		try {
+			// Collect the applied IDs before reading the journal: a concurrent cleanup may remove a
+			// marker, and forget its ID, after the journal has been read.
+			Set<String> applied = new LinkedHashSet<>(awaitingCleanup);
+			applied.addAll(strategy.appliedTransactions());
+			Set<String> outstanding = committedTransactions.read();
+			Set<String> missing = new LinkedHashSet<>(outstanding);
+			missing.removeAll(applied);
+			if (missing.isEmpty()) {
+				awaitingCleanup.addAll(outstanding);
+			} else {
+				rebuild(committedTransactions, outstanding, missing);
+			}
+			unresolved.clear();
+			lastFailure = null;
+			if (!outstanding.isEmpty()) {
+				scheduleJournalCleanup();
+			}
+		} finally {
+			commitLock.unlock();
 		}
+	}
+
+	private void rebuild(CommittedTransactions committedTransactions, Set<String> outstanding, Set<String> missing)
+			throws IOException {
+		logger.warn("The FTS index may miss the updates of the committed RDF transactions {}; "
+				+ "rebuilding it from the RDF store", missing);
+		long startedAt = System.nanoTime();
+		try {
+			// The store is read on the delivery thread too, so its connection stays on one thread.
+			runOnDeliveryThread(() -> {
+				committedTransactions.replayStore(operations -> applyDirectly(
+						new FtsIndexUpdate("rebuild", sequenceCounter.incrementAndGet(), operations), outstanding));
+				return null;
+			});
+		} catch (Exception e) {
+			missing.forEach(id -> markUnresolved(id, "FTS index rebuild failed: " + e.getMessage()));
+			throw new IOException("Unable to rebuild the FTS index for the committed RDF transactions " + missing
+					+ ". The rebuild is repeated on the next start.", e);
+		}
+		logger.info("FTS index rebuild completed durationMs={}",
+				TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
+	}
+
+	private void applyAndRecord(FtsIndexUpdate update, Set<String> transactionIds) throws Exception {
+		runOnDeliveryThread(() -> {
+			applyDirectly(update, transactionIds);
+			return null;
+		});
+	}
+
+	private void applyDirectly(FtsIndexUpdate update, Set<String> transactionIds) throws FtsIndexUpdateException {
+		Set<String> recorded = new LinkedHashSet<>(awaitingCleanup);
+		recorded.addAll(transactionIds);
+		strategy.apply(update, recorded);
+		awaitingCleanup.addAll(transactionIds);
+		lastSuccessfulDeliveryMillis = System.currentTimeMillis();
+	}
+
+	/** Waits uninterruptibly, because the outcome of a started index write must be known. */
+	private void runOnDeliveryThread(Callable<Void> task) throws Exception {
+		Future<Void> result = deliveryExecutor.submit(task);
+		boolean interrupted = false;
+		try {
+			while (true) {
+				try {
+					result.get();
+					return;
+				} catch (InterruptedException e) {
+					interrupted = true;
+				} catch (ExecutionException e) {
+					if (e.getCause() instanceof Error error) {
+						throw error;
+					}
+					throw (Exception) e.getCause();
+				}
+			}
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
+	/**
+	 * Removes all markers of applied transactions. A marker whose removal fails stays in
+	 * {@link #awaitingCleanup} and is retried after the next update, on shutdown, and by recover().
+	 */
+	private void scheduleJournalCleanup() {
+		journalCleanupExecutor.execute(() -> {
+			for (String transactionId : awaitingCleanup) {
+				try {
+					journalCleaner.remove(transactionId);
+					awaitingCleanup.remove(transactionId);
+				} catch (Exception e) {
+					logger.warn("Unable to remove completed FTS transaction marker {}; the removal is retried",
+							transactionId, e);
+				}
+			}
+		});
+	}
+
+	private void markUnresolved(String transactionId, String reason) {
+		unresolved.add(transactionId);
+		lastFailure = reason;
+		logger.error("The FTS index may miss the update of RDF transaction {} until the next recovery or restart: {}",
+				transactionId, reason);
+	}
+
+	private void clearPrepared() {
+		preparedTransactionId = null;
+		preparedOperations = null;
 	}
 
 	@Override
@@ -137,9 +250,7 @@ public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoor
 	public void close() {
 		// Reject later prepare() calls only; the strategy may still be mid-apply() on another
 		// thread, so it must not be closed until awaitTermination() confirms that has finished.
-		// journalCleanupExecutor is left running too: an in-flight activate() on another thread
-		// may not have submitted its removal task yet, and shutting the executor down here would
-		// reject that submission once activate() gets there.
+		// The executors are left running too, since an in-flight activate() still needs them.
 		closed = true;
 	}
 
@@ -153,24 +264,33 @@ public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoor
 		// holding the base sail's own commit lock that the cleanup task needs. close() is always
 		// called before awaitTermination() (see FtsSail#shutDown), so once this thread has held
 		// commitLock once, no later prepare() can ever succeed and no one will need commitLock again.
-		boolean shouldFinish;
 		commitLock.lockInterruptibly();
 		try {
-			shouldFinish = strategyClosed.compareAndSet(false, true);
+			if (!journalCleanupExecutor.isShutdown()) {
+				if (!awaitingCleanup.isEmpty()) {
+					scheduleJournalCleanup();
+				}
+				journalCleanupExecutor.shutdown();
+			}
 		} finally {
 			commitLock.unlock();
 		}
-		if (!shouldFinish) {
-			return;
-		}
-		journalCleanupExecutor.shutdown();
+		// An interrupt here leaves the strategy open, so that a repeated call can finish the job.
 		if (!journalCleanupExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
 			logger.warn("FTS journal marker cleanup did not finish within the shutdown grace period; "
-					+ "any transaction whose marker removal is still pending will be reported as "
-					+ "unresolved by recover() on the next restart until removed manually");
+					+ "the remaining markers are removed on the next start");
 			journalCleanupExecutor.shutdownNow();
 		}
-		strategy.close();
+		if (strategyClosed.compareAndSet(false, true)) {
+			try {
+				runOnDeliveryThread(() -> {
+					strategy.close();
+					return null;
+				});
+			} finally {
+				deliveryExecutor.shutdown();
+			}
+		}
 	}
 
 	private void ensureOpen() throws IOException {
@@ -196,7 +316,16 @@ public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoor
 				return;
 			}
 			released = true;
-			commitLock.unlock();
+			try {
+				if (preparedTransactionId != null) {
+					// Neither activated nor rolled back: the outcome of the RDF commit is unknown. Let
+					// other transactions continue; recover() decides by means of the RDF journal.
+					markUnresolved(preparedTransactionId, "The outcome of the RDF commit is unknown");
+					clearPrepared();
+				}
+			} finally {
+				commitLock.unlock();
+			}
 		}
 	}
 }

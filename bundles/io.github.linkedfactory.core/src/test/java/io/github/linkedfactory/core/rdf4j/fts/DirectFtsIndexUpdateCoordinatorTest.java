@@ -14,9 +14,12 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -116,13 +119,13 @@ public class DirectFtsIndexUpdateCoordinatorTest {
 	}
 
 	@Test
-	public void recoverThrowsNamingEachTransactionWhenACommittedTransactionHasNoRecordOfBeingApplied()
+	public void recoverThrowsNamingEachMissingTransactionWhenTheStoreCannotBeReplayed()
 			throws Exception {
 		DirectFtsIndexUpdateCoordinator coordinator =
 				new DirectFtsIndexUpdateCoordinator(new RecordingStrategy(), new RecordingJournalCleaner());
 		try {
 			coordinator.recover(Set.of("orphaned-tx"));
-			fail("Expected recover() to refuse to silently resume with an unresolved journal marker");
+			fail("Expected recover() to fail when the index cannot be rebuilt");
 		} catch (IOException expected) {
 			assertTrue(expected.getMessage().contains("orphaned-tx"));
 		}
@@ -316,6 +319,201 @@ public class DirectFtsIndexUpdateCoordinatorTest {
 		}
 	}
 
+	@Test
+	public void laterTransactionsContinueAfterAFailedApply() throws Exception {
+		AtomicBoolean fail = new AtomicBoolean(true);
+		RecordingStrategy strategy = new RecordingStrategy() {
+			@Override
+			public void apply(FtsIndexUpdate update) throws FtsIndexUpdateException {
+				if (fail.getAndSet(false)) {
+					throw new FtsIndexUpdateException("forced failure");
+				}
+				super.apply(update);
+			}
+		};
+		RecordingJournalCleaner cleaner = new RecordingJournalCleaner();
+		DirectFtsIndexUpdateCoordinator coordinator = new DirectFtsIndexUpdateCoordinator(strategy, cleaner);
+
+		try (FtsIndexUpdateCoordinator.CommitLock lock = coordinator.acquireCommitLock()) {
+			coordinator.prepare("tx-1", lock.nextSequence(), List.of());
+			coordinator.activate("tx-1");
+			fail("Expected the forced failure");
+		} catch (FtsIndexUpdateException expected) {
+			// expected
+		}
+		commitThroughCoordinator(coordinator, "tx-2");
+
+		assertEquals("tx-2", strategy.applied.get(0).transactionId());
+		assertEquals("the missing update must stay visible in the status",
+				"forced failure", coordinator.status().lastFailure());
+		coordinator.close();
+		coordinator.awaitTermination();
+		assertEquals(List.of("tx-2"), cleaner.removed);
+	}
+
+	@Test
+	public void laterTransactionsContinueAfterAnUnknownRdfCommitOutcome() throws Exception {
+		RecordingStrategy strategy = new RecordingStrategy();
+		DirectFtsIndexUpdateCoordinator coordinator =
+				new DirectFtsIndexUpdateCoordinator(strategy, new RecordingJournalCleaner());
+
+		// FtsSailConnection neither activates nor rolls back when the RDF commit itself throws.
+		try (FtsIndexUpdateCoordinator.CommitLock lock = coordinator.acquireCommitLock()) {
+			coordinator.prepare("tx-unknown", lock.nextSequence(), List.of());
+		}
+		assertNotNull(coordinator.status().lastFailure());
+		commitThroughCoordinator(coordinator, "tx-2");
+		assertEquals(1, strategy.applied.size());
+
+		coordinator.recover(Set.of());
+		assertNull(coordinator.status().lastFailure());
+	}
+
+	@Test
+	public void closeBetweenPrepareAndActivateStillAppliesTheCommittedUpdate() throws Exception {
+		RecordingStrategy strategy = new RecordingStrategy();
+		RecordingJournalCleaner cleaner = new RecordingJournalCleaner();
+		DirectFtsIndexUpdateCoordinator coordinator = new DirectFtsIndexUpdateCoordinator(strategy, cleaner);
+
+		try (FtsIndexUpdateCoordinator.CommitLock lock = coordinator.acquireCommitLock()) {
+			coordinator.prepare("tx-1", lock.nextSequence(), List.of());
+			coordinator.close();
+			coordinator.activate("tx-1");
+		}
+		coordinator.awaitTermination();
+
+		assertEquals(1, strategy.applied.size());
+		assertEquals(List.of("tx-1"), cleaner.removed);
+		assertEquals(1, strategy.closeCount.get());
+	}
+
+	@Test
+	public void failedMarkerRemovalIsRetriedOnShutdown() throws Exception {
+		AtomicInteger attempts = new AtomicInteger();
+		CountDownLatch firstAttempt = new CountDownLatch(1);
+		DirectFtsIndexUpdateCoordinator coordinator =
+				new DirectFtsIndexUpdateCoordinator(new RecordingStrategy(), transactionId -> {
+					if (attempts.incrementAndGet() == 1) {
+						firstAttempt.countDown();
+						throw new IOException("forced cleanup failure");
+					}
+				});
+
+		commitThroughCoordinator(coordinator, "tx-1");
+		assertTrue(firstAttempt.await(5, TimeUnit.SECONDS));
+		coordinator.close();
+		coordinator.awaitTermination();
+
+		assertEquals(2, attempts.get());
+	}
+
+	@Test
+	public void unremovedMarkersAreRecordedWithEveryLaterUpdate() throws Exception {
+		TrackingStrategy strategy = new TrackingStrategy();
+		DirectFtsIndexUpdateCoordinator coordinator =
+				new DirectFtsIndexUpdateCoordinator(strategy, transactionId -> {
+					throw new IOException("forced cleanup failure");
+				});
+
+		commitThroughCoordinator(coordinator, "tx-1");
+		commitThroughCoordinator(coordinator, "tx-2");
+
+		assertEquals(Set.of("tx-1", "tx-2"), strategy.recorded);
+	}
+
+	@Test
+	public void recoverRemovesMarkersOfRecordedTransactionsWithoutARebuild() throws Exception {
+		TrackingStrategy strategy = new TrackingStrategy();
+		strategy.recorded = Set.of("tx-1");
+		RecordingJournalCleaner cleaner = new RecordingJournalCleaner();
+		DirectFtsIndexUpdateCoordinator coordinator = new DirectFtsIndexUpdateCoordinator(strategy, cleaner);
+
+		coordinator.recover(Set.of("tx-1"));
+
+		awaitJournalCleanerRemoval(cleaner, "tx-1");
+		assertEquals(List.of("tx-1"), cleaner.removed);
+		assertTrue(strategy.applied.isEmpty());
+	}
+
+	@Test
+	public void recoverRebuildsTheIndexWhenAnUpdateIsMissing() throws Exception {
+		TrackingStrategy strategy = new TrackingStrategy();
+		RecordingJournalCleaner cleaner = new RecordingJournalCleaner();
+		DirectFtsIndexUpdateCoordinator coordinator = new DirectFtsIndexUpdateCoordinator(strategy, cleaner);
+
+		coordinator.recover(new FtsIndexUpdateCoordinator.CommittedTransactions() {
+			@Override
+			public Set<String> read() {
+				return Set.of("tx-1");
+			}
+
+			@Override
+			public void replayStore(FtsIndexUpdateCoordinator.StoreReplayConsumer consumer) throws Exception {
+				consumer.accept(List.of(new FtsIndexOperation.Clear()));
+			}
+		});
+
+		assertEquals(1, strategy.applied.size());
+		assertEquals(Set.of("tx-1"), strategy.recorded);
+		awaitJournalCleanerRemoval(cleaner, "tx-1");
+		assertEquals(List.of("tx-1"), cleaner.removed);
+	}
+
+	@Test
+	public void interruptedAwaitTerminationCanBeRepeatedAndThenClosesTheStrategy() throws Exception {
+		CountDownLatch cleanupStarted = new CountDownLatch(1);
+		CountDownLatch releaseCleanup = new CountDownLatch(1);
+		RecordingStrategy strategy = new RecordingStrategy();
+		DirectFtsIndexUpdateCoordinator coordinator =
+				new DirectFtsIndexUpdateCoordinator(strategy, transactionId -> {
+					cleanupStarted.countDown();
+					releaseCleanup.await(10, TimeUnit.SECONDS);
+				});
+		commitThroughCoordinator(coordinator, "tx-1");
+		assertTrue(cleanupStarted.await(5, TimeUnit.SECONDS));
+		coordinator.close();
+
+		AtomicBoolean interrupted = new AtomicBoolean();
+		Thread terminator = new Thread(() -> {
+			try {
+				coordinator.awaitTermination();
+			} catch (InterruptedException e) {
+				interrupted.set(true);
+			} catch (Exception ignored) {
+			}
+		});
+		terminator.start();
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+		while (terminator.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+			Thread.sleep(5);
+		}
+		terminator.interrupt();
+		terminator.join(5000);
+		assertTrue(interrupted.get());
+
+		releaseCleanup.countDown();
+		coordinator.awaitTermination();
+		assertEquals(1, strategy.closeCount.get());
+	}
+
+	@Test
+	public void prepareRejectsTransactionsWhenTheIndexIsNotWritable() throws Exception {
+		RecordingStrategy strategy = new RecordingStrategy() {
+			@Override
+			public void ensureWritable() throws IOException {
+				throw new IOException("index closed");
+			}
+		};
+		DirectFtsIndexUpdateCoordinator coordinator =
+				new DirectFtsIndexUpdateCoordinator(strategy, new RecordingJournalCleaner());
+		try (FtsIndexUpdateCoordinator.CommitLock lock = coordinator.acquireCommitLock()) {
+			coordinator.prepare("tx-1", lock.nextSequence(), List.of());
+			fail("Expected the transaction to be rejected before RDF commits");
+		} catch (IOException expected) {
+			assertEquals("index closed", expected.getMessage());
+		}
+	}
+
 	private static RecordingStrategy blockingStrategy(CountDownLatch applyStarted, CountDownLatch releaseApply) {
 		return new RecordingStrategy() {
 			@Override
@@ -363,6 +561,21 @@ public class DirectFtsIndexUpdateCoordinatorTest {
 		@Override
 		public void close() {
 			closeCount.incrementAndGet();
+		}
+	}
+
+	private static final class TrackingStrategy extends RecordingStrategy {
+		volatile Set<String> recorded = Set.of();
+
+		@Override
+		public void apply(FtsIndexUpdate update, Set<String> appliedTransactions) throws FtsIndexUpdateException {
+			apply(update);
+			recorded = Set.copyOf(appliedTransactions);
+		}
+
+		@Override
+		public Set<String> appliedTransactions() {
+			return recorded;
 		}
 	}
 

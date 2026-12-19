@@ -69,6 +69,10 @@ public class FtsSailConnection extends NotifyingSailConnectionWrapper {
 	 * @return true if the statement should be indexed, false otherwise
 	 */
 	private boolean isIndexedStatement(Statement statement) {
+		return isIndexedStatement(statement, excludedModels);
+	}
+
+	static boolean isIndexedStatement(Statement statement, Set<String> excludedModels) {
 		Value object = statement.getObject();
 		if (!(object instanceof Literal)) {
 			return false;

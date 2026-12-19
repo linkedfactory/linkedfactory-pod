@@ -23,7 +23,6 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 
 /**
  * Not a JMH benchmark -- recovery-after-crash doesn't fit JMH's fork/warmup model. Reports (does
@@ -31,7 +30,7 @@ import static org.junit.Assert.fail;
  * the same {@code ProcessBuilder} + {@code Runtime.getRuntime().halt()} crash-worker pattern as
  * {@link io.github.linkedfactory.core.rdf4j.fts.LuceneFtsCrashRecoveryTest} /
  * {@link io.github.linkedfactory.core.rdf4j.fts.LuceneFtsSynchronousCrashRecoveryTest}. Lucene
- * only, sync vs. async: that comparison (WAL-replay vs. refuse-and-require-manual-intervention)
+ * only, sync vs. async: that comparison (WAL replay vs. index rebuild)
  * is what issues #74/#91 actually care about here; backend choice is a separate axis already
  * covered by existing correctness tests, not re-measured as a timing benchmark.
  */
@@ -39,6 +38,7 @@ public class FtsRecoveryTimingBenchmark {
 	private static final int CRASH_EXIT_CODE = 74;
 	private static final String STORE_IDENTITY = "fts-recovery-timing-store";
 	private static final int ASYNC_BATCH_SIZE = 200;
+	private static final int SYNC_STATEMENTS = 10_000;
 
 	@Rule
 	public TemporaryFolder temporaryFolder = new TemporaryFolder();
@@ -91,7 +91,7 @@ public class FtsRecoveryTimingBenchmark {
 	}
 
 	@Test
-	public void reportsSyncRefusalTimingAfterACrashWithAnUnresolvedJournalMarker() throws Exception {
+	public void reportsSyncRebuildTimingAfterACrashWithAMissingUpdate() throws Exception {
 		Path root = temporaryFolder.newFolder().toPath();
 		Path rdfStore = root.resolve("rdf-store");
 		Path indexDir = root.resolve("lucene-index");
@@ -112,23 +112,13 @@ public class FtsRecoveryTimingBenchmark {
 			SailRepository repository = new SailRepository(sail);
 
 			long initStart = System.nanoTime();
+			repository.init();
+			long initEnd = System.nanoTime();
 			try {
-				repository.init();
-				fail("Expected synchronous delivery to refuse to resume with an unresolved journal marker");
-			} catch (Exception expected) {
-				long initEnd = System.nanoTime();
-				System.out.printf(
-						"[FtsRecoveryTimingBenchmark] sync: repository.init() refused to resume after %.2f ms "
-								+ "-- synchronous delivery keeps no WAL, so there is nothing to replay; this is the "
-								+ "cost of detecting and reporting the unresolved transaction, not a successful "
-								+ "recovery. Manual confirm-or-rebuild is required (see "
-								+ "DirectFtsIndexUpdateCoordinator#recover).%n",
-						(initEnd - initStart) / 1_000_000.0);
+				System.out.printf("[FtsRecoveryTimingBenchmark] sync: repository.init() including the index rebuild "
+						+ "of %d statements took %.1f ms%n", SYNC_STATEMENTS, (initEnd - initStart) / 1_000_000.0);
 			} finally {
-				try {
-					sail.getBaseSail().shutDown();
-				} catch (Exception ignored) {
-				}
+				repository.shutDown();
 			}
 		}
 	}
@@ -182,18 +172,9 @@ public class FtsRecoveryTimingBenchmark {
 
 		public static void main(String[] args) throws Exception {
 			Path rdfStore = Path.of(args[0]);
-			Path indexDir = Path.of(args[2]);
 			CountDownLatch keepAlive = new CountDownLatch(1);
 
-			LuceneFtsIndex index = new LuceneFtsIndex(indexDir);
-			LuceneFtsSearchService delegate = new LuceneFtsSearchService(index);
-			FtsIndexUpdateStrategy strategy = update -> {
-				try {
-					delegate.apply(update);
-				} finally {
-					Runtime.getRuntime().halt(CRASH_EXIT_CODE);
-				}
-			};
+			FtsIndexUpdateStrategy strategy = update -> Runtime.getRuntime().halt(CRASH_EXIT_CODE);
 
 			FtsSail sail = new FtsSail(strategy, null, null, FtsFederatedServiceConfig.defaults(),
 					Set.of(), new DirectFtsIndexUpdateCoordinatorFactory());
@@ -203,8 +184,10 @@ public class FtsRecoveryTimingBenchmark {
 			var vf = SimpleValueFactory.getInstance();
 			try (SailRepositoryConnection connection = repository.getConnection()) {
 				connection.begin();
-				connection.add(vf.createIRI("urn:recovery-timing:sync"), vf.createIRI("urn:p"),
-						vf.createLiteral("recovery-timing-sync-fox"), vf.createIRI("urn:context"));
+				for (int i = 0; i < SYNC_STATEMENTS; i++) {
+					connection.add(vf.createIRI("urn:recovery-timing:" + i), vf.createIRI("urn:p"),
+							vf.createLiteral("recovery-timing-sync-fox-" + i), vf.createIRI("urn:context"));
+				}
 				connection.commit();
 			}
 			keepAlive.await();

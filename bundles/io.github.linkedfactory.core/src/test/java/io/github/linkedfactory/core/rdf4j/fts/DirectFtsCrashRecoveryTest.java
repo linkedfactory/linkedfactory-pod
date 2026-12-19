@@ -12,19 +12,20 @@ import org.junit.rules.TemporaryFolder;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
-import static org.junit.Assert.fail;
 
 /**
  * Crash-recovery analogue of {@link FtsSailCrashRecoveryTest}, for the WAL-free
  * {@link DirectFtsIndexUpdateCoordinator}. Unlike the async coordinator, there is no durable
- * record of a prepared update once the RDF transaction has committed, so a crash after that
- * point must make {@link FtsSail#init()} refuse to start rather than silently resume with a
- * possibly inconsistent index (see {@link DirectFtsIndexUpdateCoordinator#recover}).
+ * record of a prepared update once the RDF transaction has committed, so after a crash past that
+ * point {@link FtsSail#init()} must rebuild the index from the RDF store (see
+ * {@link DirectFtsIndexUpdateCoordinator#recover}).
  */
 public class DirectFtsCrashRecoveryTest {
 	private static final int CRASH_EXIT_CODE = 73;
@@ -50,34 +51,29 @@ public class DirectFtsCrashRecoveryTest {
 					CRASH_EXIT_CODE, child.exitValue());
 			assertEquals(point.hasBackendEffect, Files.exists(backendEffect));
 
-			FtsSail sail = new FtsSail(new RecordingStrategy(), null, null,
+			RecordingStrategy strategy = new RecordingStrategy();
+			FtsSail sail = new FtsSail(strategy, null, null,
 					FtsFederatedServiceConfig.defaults(), Set.of(), new DirectFtsIndexUpdateCoordinatorFactory());
 			sail.setBaseSail(new NativeStore(rdfStore.toFile()));
 			SailRepository repository = new SailRepository(sail);
-
-			if (point.recoveryMustFail) {
-				try {
-					repository.init();
-					fail("Expected recovery to refuse to silently resume at " + point);
-				} catch (Exception expected) {
-					// Expected: synchronous delivery keeps no WAL, so the unresolved journal
-					// marker left by the crash cannot be replayed and must not be silently ignored.
-				} finally {
-					try {
-						sail.getBaseSail().shutDown();
-					} catch (Exception ignored) {
-					}
-				}
-			} else {
-				repository.init();
-				try {
-					try (SailRepositoryConnection connection = repository.getConnection()) {
-						assertEquals(point.rdfCommitted, connection.hasStatement(statement(point), false));
-					}
-				} finally {
-					repository.shutDown();
-				}
+			repository.init();
+			try (SailRepositoryConnection connection = repository.getConnection()) {
+				assertEquals(point.rdfCommitted, connection.hasStatement(statement(point), false));
+			} finally {
+				repository.shutDown();
 			}
+			// The fake strategy cannot record applied transactions, so every marker forces a rebuild.
+			assertEquals("Unexpected rebuild at " + point,
+					point.rdfCommitted ? List.of(Set.of(), Set.of(statement(point))) : List.of(), strategy.operations);
+
+			// The markers are gone, so the next start must not rebuild again.
+			RecordingStrategy restarted = new RecordingStrategy();
+			FtsSail restartedSail = new FtsSail(restarted, null, null,
+					FtsFederatedServiceConfig.defaults(), Set.of(), new DirectFtsIndexUpdateCoordinatorFactory());
+			restartedSail.setBaseSail(new NativeStore(rdfStore.toFile()));
+			restartedSail.init();
+			restartedSail.shutDown();
+			assertEquals(List.of(), restarted.operations);
 		}
 	}
 
@@ -100,24 +96,29 @@ public class DirectFtsCrashRecoveryTest {
 	}
 
 	private enum CrashPoint {
-		AFTER_PREPARE(false, false, false),
-		AFTER_RDF_COMMIT_BEFORE_APPLY(false, true, true),
-		AFTER_APPLY_BEFORE_JOURNAL_CLEANUP(true, true, true);
+		AFTER_PREPARE(false, false),
+		AFTER_RDF_COMMIT_BEFORE_APPLY(false, true),
+		AFTER_APPLY_BEFORE_JOURNAL_CLEANUP(true, true);
 
 		private final boolean hasBackendEffect;
 		private final boolean rdfCommitted;
-		private final boolean recoveryMustFail;
 
-		CrashPoint(boolean hasBackendEffect, boolean rdfCommitted, boolean recoveryMustFail) {
+		CrashPoint(boolean hasBackendEffect, boolean rdfCommitted) {
 			this.hasBackendEffect = hasBackendEffect;
 			this.rdfCommitted = rdfCommitted;
-			this.recoveryMustFail = recoveryMustFail;
 		}
 	}
 
 	private static final class RecordingStrategy implements FtsIndexUpdateStrategy {
+		/** The added statements per operation; empty for the initial clear. */
+		private final List<Set<Statement>> operations = new ArrayList<>();
+
 		@Override
 		public void apply(FtsIndexUpdate update) {
+			for (FtsIndexOperation operation : update.operations()) {
+				operations.add(operation instanceof FtsIndexOperation.Statements statements
+						? statements.added() : Set.of());
+			}
 		}
 	}
 

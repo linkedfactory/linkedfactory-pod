@@ -59,6 +59,7 @@ public class LuceneFtsIndex implements AutoCloseable {
 	// positions in encode()/decodeEntries(), so any SEP characters inside it stay part of the
 	// value instead of being parsed as a field boundary.
 	private static final char SEP = '\u0001';
+	private static final String APPLIED_TRANSACTIONS_KEY = "linkedfactory.fts.applied-transactions";
 	private static final int BATCH_CHUNK_SIZE = 2_000;
 	private static final int LARGE_DOCUMENT_ENTRY_WARNING_THRESHOLD = 10_000;
 
@@ -67,6 +68,7 @@ public class LuceneFtsIndex implements AutoCloseable {
 	private final IndexWriter writer;
 	private final SearcherManager searcherManager;
 	private final Object lock = new Object();
+	private volatile Set<String> appliedTransactions;
 
 	public record FieldValue(String field, String value, boolean iri, String context, String language,
 			String datatype) {
@@ -80,6 +82,7 @@ public class LuceneFtsIndex implements AutoCloseable {
 					+ "are re-imported.", indexDir);
 		}
 		this.writer = new IndexWriter(directory, new IndexWriterConfig(analyzer));
+		this.appliedTransactions = readAppliedTransactions(writer);
 		writer.commit();
 		this.searcherManager = new SearcherManager(writer, null);
 	}
@@ -172,6 +175,42 @@ public class LuceneFtsIndex implements AutoCloseable {
 			writer.commit();
 		}
 		searcherManager.maybeRefresh();
+	}
+
+	/** Commits and stores the transaction IDs in the same atomic Lucene commit. */
+	public void commit(Set<String> transactionIds) throws IOException {
+		synchronized (lock) {
+			writer.setLiveCommitData(
+					Map.of(APPLIED_TRANSACTIONS_KEY, String.join(",", transactionIds)).entrySet());
+			writer.commit();
+			appliedTransactions = Set.copyOf(transactionIds);
+		}
+		searcherManager.maybeRefresh();
+	}
+
+	/** Returns the transaction IDs stored with the last commit that recorded any. */
+	public Set<String> appliedTransactions() {
+		return appliedTransactions;
+	}
+
+	/** Fails if Lucene has closed the writer, which it does after fatal errors such as a full disk. */
+	public void ensureWritable() throws IOException {
+		if (!writer.isOpen()) {
+			throw new IOException("The Lucene FTS index does not accept updates after a fatal error; "
+					+ "fix the cause and restart", writer.getTragicException());
+		}
+	}
+
+	private static Set<String> readAppliedTransactions(IndexWriter writer) {
+		Iterable<Map.Entry<String, String>> commitData = writer.getLiveCommitData();
+		if (commitData != null) {
+			for (Map.Entry<String, String> entry : commitData) {
+				if (APPLIED_TRANSACTIONS_KEY.equals(entry.getKey()) && !entry.getValue().isEmpty()) {
+					return Set.of(entry.getValue().split(","));
+				}
+			}
+		}
+		return Set.of();
 	}
 
 	public List<FtsSearchHit> search(FtsSearchRequest request) throws Exception {

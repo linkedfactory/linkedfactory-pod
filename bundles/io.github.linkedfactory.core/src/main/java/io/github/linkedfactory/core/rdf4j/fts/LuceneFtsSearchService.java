@@ -17,6 +17,8 @@ import java.util.Set;
 public class LuceneFtsSearchService implements FtsSearchService {
 	private final LuceneFtsIndex index;
 	private final String registryKey;
+	// Set only while apply(update, appliedTransactions) runs; coordinators serialize updates.
+	private Set<String> transactionsToRecord;
 
 	public LuceneFtsSearchService(LuceneFtsIndex index) {
 		this(index, null);
@@ -61,7 +63,31 @@ public class LuceneFtsSearchService implements FtsSearchService {
 
 	@Override
 	public void commit() throws IOException {
-		index.commit();
+		if (transactionsToRecord == null) {
+			index.commit();
+		} else {
+			index.commit(transactionsToRecord);
+		}
+	}
+
+	@Override
+	public void apply(FtsIndexUpdate update, Set<String> appliedTransactions) throws FtsIndexUpdateException {
+		transactionsToRecord = appliedTransactions;
+		try {
+			apply(update);
+		} finally {
+			transactionsToRecord = null;
+		}
+	}
+
+	@Override
+	public Set<String> appliedTransactions() {
+		return index.appliedTransactions();
+	}
+
+	@Override
+	public void ensureWritable() throws IOException {
+		index.ensureWritable();
 	}
 
 	@Override
