@@ -8,6 +8,12 @@ public class LuceneSearchBackendFactory implements FtsSearchBackendFactory {
 		return BACKEND_TYPE;
 	}
 
+	/** The endpoint is a local directory, which a query must not be able to choose or create. */
+	@Override
+	public boolean supportsRelativeServicePaths() {
+		return false;
+	}
+
 	@Override
 	public FtsSearchBackend create(FtsFederatedServiceConfig config) throws Exception {
 		String indexDir = config.getEndpoint();

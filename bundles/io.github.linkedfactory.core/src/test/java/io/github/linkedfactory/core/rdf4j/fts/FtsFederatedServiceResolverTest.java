@@ -4,9 +4,12 @@ import io.github.linkedfactory.core.rdf4j.fts.elastic.ElasticKeywordSearchBacken
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.junit.Test;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -72,5 +75,24 @@ public class FtsFederatedServiceResolverTest {
 		} catch (QueryEvaluationException expected) {
 			assertTrue(expected.getMessage().contains("Unknown FTS backend"));
 		}
+	}
+
+	@Test
+	public void rejectsRelativeServicePathsForLucene() throws Exception {
+		Path baseDir = Files.createTempDirectory("lucene-fts-resolver-");
+		FtsFederatedServiceResolver resolver = new FtsFederatedServiceResolver(
+				new FtsFederatedServiceConfig("lucene", baseDir.resolve("index").toString(), null, true, 100));
+		for (String path : List.of("other/dir", "../other", "/other")) {
+			try {
+				resolver.getService("fts:" + path);
+				fail("Expected QueryEvaluationException");
+			} catch (QueryEvaluationException expected) {
+				assertTrue(expected.getCause().getMessage().contains("does not support relative service paths"));
+			}
+		}
+		try (var files = Files.list(baseDir)) {
+			assertEquals("a query must not create directories", 0, files.count());
+		}
+		Files.delete(baseDir);
 	}
 }
