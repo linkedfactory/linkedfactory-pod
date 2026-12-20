@@ -69,6 +69,8 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 	private final FtsIndexUpdateStrategy strategy;
 	private final FtsIndexUpdateCoordinator.JournalCleaner journalCleaner;
 	private final FileMove fileMove;
+	// Without it, status() can miss a record that changes its state while the directory is listed.
+	private final Object renameLock = new Object();
 	private final ReentrantLock jvmLock;
 	private final ReentrantLock jvmWorkerLock;
 	private final long shutdownGraceMillis;
@@ -189,7 +191,7 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 			throw e instanceof IOException io ? io : new IOException("Unable to serialize FTS update", e);
 		}
 		forceFile(staging);
-		fileMove.move(staging, prepared, StandardCopyOption.ATOMIC_MOVE);
+		renameRecord(staging, prepared);
 		forceDirectory();
 	}
 
@@ -199,7 +201,7 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 		Path prepared = directory.resolve(transactionId + ".prepared");
 		long sequence = readSequence(prepared);
 		Path pending = pendingPath(sequence, transactionId);
-		fileMove.move(prepared, pending, StandardCopyOption.ATOMIC_MOVE);
+		renameRecord(prepared, pending);
 		forceDirectory();
 		signalWorker();
 	}
@@ -324,8 +326,13 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 	}
 
 	private void activateWithoutScheduling(String transactionId, long sequence) throws IOException {
-		fileMove.move(directory.resolve(transactionId + ".prepared"), pendingPath(sequence, transactionId),
-				StandardCopyOption.ATOMIC_MOVE);
+		renameRecord(directory.resolve(transactionId + ".prepared"), pendingPath(sequence, transactionId));
+	}
+
+	private void renameRecord(Path source, Path target) throws IOException {
+		synchronized (renameLock) {
+			fileMove.move(source, target, StandardCopyOption.ATOMIC_MOVE);
+		}
 	}
 
 	private void readSequenceCounter() throws IOException {
@@ -410,36 +417,45 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 		long oldestSequence = -1;
 		long oldestModified = Long.MAX_VALUE;
 		long now = System.currentTimeMillis();
-		try (var files = Files.list(directory)) {
-			for (Path path : files.toList()) {
-				String name = path.getFileName().toString();
-				try {
-					long fileBytes = Files.size(path);
-					if (Files.isRegularFile(path)) {
-						directoryBytes = Math.addExact(directoryBytes, fileBytes);
-					}
-					if (!(name.endsWith(".prepared") || name.endsWith(".pending") || name.endsWith(".done"))) {
-						continue;
-					}
-					long modified = Files.getLastModifiedTime(path).toMillis();
-					long sequence = readSequence(path);
-					count++;
-					bytes = Math.addExact(bytes, fileBytes);
-					if (name.endsWith(".pending")) {
-						pendingCount++;
-					}
-					if (!name.endsWith(".done") && modified < oldestModified) {
-						oldestModified = modified;
-						oldestAgeMillis = Math.max(0, now - modified);
-						oldestSequence = sequence;
-					}
-				} catch (NoSuchFileException ignored) {
-					// The worker may have acknowledged and removed this record during the snapshot.
-				} catch (AccessDeniedException ignored) {
-					// Same benign race as above, but on Windows: a concurrent rename/delete of this
-					// file by the worker can surface as AccessDeniedException instead of
-					// NoSuchFileException while the path is still visible in the directory listing.
+		List<Path> paths;
+		synchronized (renameLock) {
+			try (var files = Files.list(directory)) {
+				paths = files.toList();
+			}
+		}
+		for (Path path : paths) {
+			String name = path.getFileName().toString();
+			boolean record = name.endsWith(".prepared") || name.endsWith(".pending") || name.endsWith(".done");
+			// Records are counted by their listed names, so the counts are a consistent snapshot even if
+			// the worker renames or removes a file before its details are read below.
+			if (record) {
+				count++;
+			}
+			if (name.endsWith(".pending")) {
+				pendingCount++;
+			}
+			try {
+				long fileBytes = Files.size(path);
+				if (Files.isRegularFile(path)) {
+					directoryBytes = Math.addExact(directoryBytes, fileBytes);
 				}
+				if (!record) {
+					continue;
+				}
+				bytes = Math.addExact(bytes, fileBytes);
+				long modified = Files.getLastModifiedTime(path).toMillis();
+				long sequence = readSequence(path);
+				if (!name.endsWith(".done") && modified < oldestModified) {
+					oldestModified = modified;
+					oldestAgeMillis = Math.max(0, now - modified);
+					oldestSequence = sequence;
+				}
+			} catch (NoSuchFileException ignored) {
+				// The file was renamed or removed after it was listed.
+			} catch (AccessDeniedException ignored) {
+				// Same benign race as above, but on Windows: a concurrent rename/delete of this
+				// file by the worker can surface as AccessDeniedException instead of
+				// NoSuchFileException while the path is still visible in the directory listing.
 			}
 		}
 		return new FtsOutboxStatus(count, pendingCount, bytes, directoryBytes, oldestAgeMillis, oldestSequence,
@@ -574,7 +590,7 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 		for (WalRecord record : records) {
 			Path pending = record.path();
 			Path done = pending.resolveSibling(pending.getFileName().toString().replace(".pending", ".done"));
-			fileMove.move(pending, done, StandardCopyOption.ATOMIC_MOVE);
+			renameRecord(pending, done);
 		}
 	}
 

@@ -127,6 +127,27 @@ public class FileFtsIndexUpdateCoordinatorBatchTest {
 	}
 
 	@Test
+	public void recordCountNeverIncreasesWhileRecordsAreDelivered() throws Exception {
+		int count = 2_000;
+		BatchStrategy strategy = new BatchStrategy(true);
+		try (FileFtsIndexUpdateCoordinator coordinator = coordinator(strategy, id -> {
+		})) {
+			coordinator.recover(Set.of());
+			commitWhileFirstDeliveryIsBlocked(coordinator, strategy, count);
+			int previous = count;
+			long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+			while (previous > 0 && System.nanoTime() < deadline) {
+				int current = coordinator.status().recordCount();
+				assertTrue("Record count rose from " + previous + " to " + current, current <= previous);
+				previous = current;
+			}
+			assertEquals(0, previous);
+			assertEquals(0, coordinator.status().recordCount());
+		}
+		assertEquals(LongStream.rangeClosed(1, count).boxed().toList(), strategy.sequences());
+	}
+
+	@Test
 	public void luceneCommitsOncePerBatchAndKeepsOperationOrder() throws Exception {
 		Path indexDir = temporaryFolder.newFolder("index").toPath();
 		try (LuceneFtsIndex index = new LuceneFtsIndex(indexDir)) {
@@ -235,18 +256,11 @@ public class FileFtsIndexUpdateCoordinatorBatchTest {
 	}
 
 	private static void awaitRecordCount(FileFtsIndexUpdateCoordinator coordinator, int count) throws Exception {
-		// The status is not an atomic snapshot: a record renamed while the directory is listed can be
-		// missing from one reading, so only a repeated count is reliable.
 		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-		int matches = 0;
-		long current = -1;
-		while (matches < 5 && System.nanoTime() < deadline) {
-			current = coordinator.status().recordCount();
-			matches = current == count ? matches + 1 : 0;
+		while (coordinator.status().recordCount() != count && System.nanoTime() < deadline) {
 			Thread.sleep(10);
 		}
-		assertEquals(count, current);
-		assertEquals("Record count did not settle", 5, matches);
+		assertEquals(count, coordinator.status().recordCount());
 	}
 
 	/** Records successful deliveries and blocks the first one until released. */
