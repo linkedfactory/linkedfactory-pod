@@ -16,8 +16,9 @@ import java.util.stream.StreamSupport;
 public class LuceneFtsSearchService implements FtsSearchService {
 	private final LuceneFtsIndex index;
 	private final String registryKey;
-	// Set only while apply(update, appliedTransactions) runs; coordinators serialize updates.
+	// Set only while an update or a rebuild is applied; coordinators serialize both.
 	private Set<String> transactionsToRecord;
+	private boolean rebuilding;
 
 	public LuceneFtsSearchService(LuceneFtsIndex index) {
 		this(index, null);
@@ -54,7 +55,9 @@ public class LuceneFtsSearchService implements FtsSearchService {
 
 	@Override
 	public void commit() throws IOException {
-		if (transactionsToRecord == null) {
+		if (rebuilding) {
+			index.commitComplete(transactionsToRecord);
+		} else if (transactionsToRecord == null) {
 			index.commit();
 		} else {
 			index.commit(transactionsToRecord);
@@ -68,6 +71,24 @@ public class LuceneFtsSearchService implements FtsSearchService {
 			apply(update);
 		} finally {
 			transactionsToRecord = null;
+		}
+	}
+
+	@Override
+	public boolean requiresRebuild() {
+		return !index.isComplete();
+	}
+
+	@Override
+	public void rebuild(FtsIndexUpdate update, Set<String> appliedTransactions) throws FtsIndexUpdateException {
+		index.markIncomplete();
+		rebuilding = true;
+		transactionsToRecord = appliedTransactions;
+		try {
+			apply(update);
+		} finally {
+			transactionsToRecord = null;
+			rebuilding = false;
 		}
 	}
 

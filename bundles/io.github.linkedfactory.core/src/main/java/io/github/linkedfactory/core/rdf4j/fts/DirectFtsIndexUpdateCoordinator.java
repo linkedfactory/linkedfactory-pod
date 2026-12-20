@@ -26,7 +26,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * The strategy records the IDs of applied transactions atomically with the index content, so
  * {@link #recover} can tell a leftover RDF journal marker of an applied update from one whose
  * update is missing. Missing updates cannot be replayed individually; the index is rebuilt from
- * the RDF store instead.
+ * the RDF store instead. The same happens if the index itself is new or incomplete.
  */
 public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordinator {
 	private static final Logger logger = LoggerFactory.getLogger(DirectFtsIndexUpdateCoordinator.class);
@@ -134,7 +134,8 @@ public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoor
 			Set<String> outstanding = committedTransactions.read();
 			Set<String> missing = new LinkedHashSet<>(outstanding);
 			missing.removeAll(applied);
-			if (missing.isEmpty()) {
+			boolean incomplete = strategy.requiresRebuild() && committedTransactions.canReplayStore();
+			if (missing.isEmpty() && !incomplete) {
 				awaitingCleanup.addAll(outstanding);
 			} else {
 				rebuild(committedTransactions, outstanding, missing);
@@ -151,20 +152,29 @@ public final class DirectFtsIndexUpdateCoordinator implements FtsIndexUpdateCoor
 
 	private void rebuild(CommittedTransactions committedTransactions, Set<String> outstanding, Set<String> missing)
 			throws IOException {
-		logger.warn("The FTS index may miss the updates of the committed RDF transactions {}; "
-				+ "rebuilding it from the RDF store", missing);
+		if (missing.isEmpty()) {
+			logger.info("The FTS index is new or incomplete; building it from the RDF store");
+		} else {
+			logger.warn("The FTS index may miss the updates of the committed RDF transactions {}; "
+					+ "rebuilding it from the RDF store", missing);
+		}
 		long startedAt = System.nanoTime();
 		try {
 			// The store is read on the delivery thread too, so its connection stays on one thread.
 			runOnDeliveryThread(() -> {
-				committedTransactions.replayStore(operations -> applyDirectly(
-						new FtsIndexUpdate("rebuild", sequenceCounter.incrementAndGet(), operations), outstanding));
+				committedTransactions.replayStore(operations -> {
+					strategy.rebuild(new FtsIndexUpdate("rebuild", sequenceCounter.incrementAndGet(), operations),
+							outstanding);
+					awaitingCleanup.clear();
+					awaitingCleanup.addAll(outstanding);
+					lastSuccessfulDeliveryMillis = System.currentTimeMillis();
+				});
 				return null;
 			});
 		} catch (Exception e) {
 			missing.forEach(id -> markUnresolved(id, "FTS index rebuild failed: " + e.getMessage()));
-			throw new IOException("Unable to rebuild the FTS index for the committed RDF transactions " + missing
-					+ ". The rebuild is repeated on the next start.", e);
+			throw new IOException("Unable to rebuild the FTS index from the RDF store. Committed RDF transactions "
+					+ "missing in the index: " + missing + ". The rebuild is repeated on the next start.", e);
 		}
 		logger.info("FTS index rebuild completed durationMs={}",
 				TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));

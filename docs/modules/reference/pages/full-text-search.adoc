@@ -233,8 +233,11 @@ It contains all indexed literals of the subject in this model:
 Adding, removing, or changing a statement rewrites the document of its subject and model, so updates take longer for subjects with thousands of literals in one model.
 An update that changes nothing, such as importing the same data again, does not rewrite documents.
 
-If the index was written by an incompatible version of Pod, the repository does not start.
-Delete `fts:indexDir` and re-import the models in this case.
+Pod builds the index from the RDF store when the repository starts if the index is missing, was not built completely, or was written by an incompatible version of Pod.
+With `fts:deliveryMode` `"sync"`, the repository is available when the index is complete.
+With `"async"`, the index is built in the background. Searches can return incomplete results until then, and new updates wait in `fts:outboxDir`.
+The log reports the start and the end.
+If `fts:indexDir` contains a Lucene index that was not created by Pod, the repository does not start.
 
 By default (`fts:deliveryMode` `"async"`), updates are staged in `fts:outboxDir` and applied by a background worker, same as the Elasticsearch backend; search results reflect a commit only after that worker has delivered it. If several updates are waiting, the worker writes up to 256 of them (at most 8 MiB, unless a single update is larger) to the index in one step, and they become searchable together. With `fts:deliveryMode` `"sync"`, each update is applied directly inside the RDF commit instead: there is no outbox, no background worker, and no delay -- the statement is searchable by the time the commit call returns, and a slow commit naturally throttles further writes instead of queuing them. The index stores which transactions it contains.
 
