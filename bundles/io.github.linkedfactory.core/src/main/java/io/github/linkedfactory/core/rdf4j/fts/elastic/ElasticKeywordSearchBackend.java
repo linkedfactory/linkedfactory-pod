@@ -99,6 +99,11 @@ public class ElasticKeywordSearchBackend implements FtsSearchBackend {
 					.put("subject", request.getIriFilter());
 		}
 
+		if (request.getContexts() != null) {
+			ArrayNode contexts = filter.addObject().putObject("terms").putArray("context");
+			request.getContexts().forEach(contexts::add);
+		}
+
 		if (request.isIncludeSnippet()) {
 			payload.putObject("highlight").putObject("fields").putObject("value");
 		}

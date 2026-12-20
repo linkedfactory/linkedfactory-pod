@@ -72,6 +72,9 @@ class LiftModule {
       bundle.getBundleContext.registerService(classOf[ContextProvider], new ContextProvider {
         def getContext(): URI = Globals.contextModel.vend.map(_.getURI).openOr(Kvin.DEFAULT_CONTEXT)
 
+        override def getQueriedContexts(): util.Set[URI] =
+          Globals.contextModel.vend.map(KvinAccess.withImports).openOr(util.Set.of(Kvin.DEFAULT_CONTEXT))
+
         override def getReadableContexts(): Predicate[URI] = Globals.contextModelSet.vend match {
           case Full(modelSet) => KvinAccess.readableContexts(modelSet, SecurityUtil.getAgents())
           case _ => _ => true

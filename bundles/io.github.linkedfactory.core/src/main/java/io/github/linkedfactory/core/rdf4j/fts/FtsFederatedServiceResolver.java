@@ -1,5 +1,6 @@
 package io.github.linkedfactory.core.rdf4j.fts;
 
+import io.github.linkedfactory.core.rdf4j.ContextProvider;
 import io.github.linkedfactory.core.rdf4j.fts.elastic.ElasticKeywordSearchBackendFactory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.query.algebra.evaluation.federation.AbstractFederatedServiceResolver;
@@ -13,17 +14,31 @@ import java.util.Map;
 public class FtsFederatedServiceResolver extends AbstractFederatedServiceResolver {
 	private final FtsFederatedServiceConfig config;
 	private final Map<String, FtsSearchBackendFactory> backendFactories;
+	private final ContextProvider contextProvider;
 
 	public FtsFederatedServiceResolver() {
 		this(FtsFederatedServiceConfig.defaults());
 	}
 
+	/** Creates a resolver whose searches are not restricted to contexts. */
 	public FtsFederatedServiceResolver(FtsFederatedServiceConfig config) {
-		this(config, java.util.List.of(new ElasticKeywordSearchBackendFactory(), new LuceneSearchBackendFactory()));
+		this(config, (ContextProvider) null);
+	}
+
+	/** Creates a resolver whose searches are restricted to the readable contexts of the given provider. */
+	public FtsFederatedServiceResolver(FtsFederatedServiceConfig config, ContextProvider contextProvider) {
+		this(config, java.util.List.of(new ElasticKeywordSearchBackendFactory(), new LuceneSearchBackendFactory()),
+				contextProvider);
 	}
 
 	public FtsFederatedServiceResolver(FtsFederatedServiceConfig config,
 			Collection<? extends FtsSearchBackendFactory> backendFactories) {
+		this(config, backendFactories, null);
+	}
+
+	private FtsFederatedServiceResolver(FtsFederatedServiceConfig config,
+			Collection<? extends FtsSearchBackendFactory> backendFactories, ContextProvider contextProvider) {
+		this.contextProvider = contextProvider;
 		this.config = config == null ? FtsFederatedServiceConfig.defaults() : config;
 		this.backendFactories = new LinkedHashMap<>();
 		if (backendFactories != null) {
@@ -48,7 +63,8 @@ public class FtsFederatedServiceResolver extends AbstractFederatedServiceResolve
 					+ backendFactories.keySet());
 		}
 		try {
-			return new FtsFederatedService(backendFactory.create(effectiveConfig(serviceUrl, backendFactory)));
+			return new FtsFederatedService(backendFactory.create(effectiveConfig(serviceUrl, backendFactory)),
+					contextProvider);
 		} catch (Exception e) {
 			throw new QueryEvaluationException("Unable to initialize FTS backend '" + backendType + "'", e);
 		}

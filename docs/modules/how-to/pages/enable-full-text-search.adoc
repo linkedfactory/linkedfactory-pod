@@ -40,6 +40,7 @@ curl --fail-with-body -X PUT 'http://localhost:9200/linkedfactory' \
 ----
 
 `subject` must be a keyword field: search results are grouped by subject, which Elasticsearch only supports on keyword fields.
+`context` must be a keyword field as well. It holds the model and is used to search only the models that a query refers to.
 
 == Add the search layer to the data repository
 

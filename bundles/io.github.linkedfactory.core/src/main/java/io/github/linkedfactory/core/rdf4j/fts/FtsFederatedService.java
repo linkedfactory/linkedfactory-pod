@@ -1,11 +1,15 @@
 package io.github.linkedfactory.core.rdf4j.fts;
 
+import io.github.linkedfactory.core.rdf4j.ContextProvider;
 import io.github.linkedfactory.core.rdf4j.common.query.CompositeBindingSet;
+import net.enilink.komma.core.URI;
+import net.enilink.komma.core.URIs;
 import org.eclipse.rdf4j.common.iteration.CloseableIteration;
 import org.eclipse.rdf4j.common.iteration.DistinctIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.common.iteration.UnionIteration;
+import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
 import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
@@ -25,15 +29,25 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 public class FtsFederatedService implements FederatedService {
 	private static final ValueFactory VF = SimpleValueFactory.getInstance();
 
 	private final FtsSearchBackend backend;
+	private final ContextProvider contextProvider;
 	private volatile boolean initialized = false;
 
+	/** Creates a service whose searches are not restricted to contexts. */
 	public FtsFederatedService(FtsSearchBackend backend) {
+		this(backend, null);
+	}
+
+	/** Creates a service whose searches are restricted to the readable contexts of the given provider. */
+	public FtsFederatedService(FtsSearchBackend backend, ContextProvider contextProvider) {
 		this.backend = backend;
+		this.contextProvider = contextProvider;
 	}
 
 	@Override
@@ -63,10 +77,14 @@ public class FtsFederatedService implements FederatedService {
 		}
 
 		FtsPattern pattern = extractPattern(service);
+		Predicate<URI> readable = contextProvider == null ? context -> true : contextProvider.getReadableContexts();
+		Set<String> defaultContexts = contextProvider == null ? null
+				: contextProvider.getQueriedContexts().stream().filter(readable).map(URI::toString)
+						.collect(Collectors.toSet());
 		List<CloseableIteration<BindingSet>> resultIters = new ArrayList<>();
 		while (bindings.hasNext()) {
 			BindingSet input = bindings.next();
-			FtsSearchRequest request = pattern.toRequest(input);
+			FtsSearchRequest request = pattern.toRequest(input, defaultContexts, readable);
 			if (request == null) {
 				continue;
 			}
@@ -205,8 +223,11 @@ public class FtsFederatedService implements FederatedService {
 			if (predicate == null || !isFtsPredicate(predicate)) {
 				continue;
 			}
-			if (!sameSubject(keywords.getSubjectVar(), stmt.getSubjectVar())) {
+			if (!sameVar(keywords.getSubjectVar(), stmt.getSubjectVar())) {
 				throw new QueryEvaluationException("SERVICE <fts:> patterns must use the same subject.");
+			}
+			if (!sameVar(keywords.getContextVar(), stmt.getContextVar())) {
+				throw new QueryEvaluationException("SERVICE <fts:> patterns must use the same graph.");
 			}
 			if (FTS.SCORE.equals(predicate)) {
 				if (score != null) {
@@ -235,7 +256,7 @@ public class FtsFederatedService implements FederatedService {
 				boost = stmt;
 			}
 		}
-		return new FtsPattern(keywords.getSubjectVar(), keywords.getObjectVar(),
+		return new FtsPattern(keywords.getContextVar(), keywords.getSubjectVar(), keywords.getObjectVar(),
 				score == null ? null : score.getObjectVar(),
 				snippet == null ? null : snippet.getObjectVar(),
 				field == null ? null : field.getObjectVar(),
@@ -250,7 +271,10 @@ public class FtsFederatedService implements FederatedService {
 		return blankNode ? VF.createBNode(subject) : VF.createIRI(subject);
 	}
 
-	private boolean sameSubject(Var a, Var b) {
+	private boolean sameVar(Var a, Var b) {
+		if (a == null || b == null) {
+			return a == b;
+		}
 		if (a.hasValue() || b.hasValue()) {
 			return a.hasValue() && b.hasValue() && a.getValue().equals(b.getValue());
 		}
@@ -283,6 +307,7 @@ public class FtsFederatedService implements FederatedService {
 	}
 
 	private static final class FtsPattern {
+		private final Var contextVar;
 		private final Var subjectVar;
 		private final Var keywordsVar;
 		private final Var scoreVar;
@@ -291,7 +316,8 @@ public class FtsFederatedService implements FederatedService {
 		private final Var limitVar;
 		private final Var boostVar;
 
-		private FtsPattern(Var subjectVar, Var keywordsVar, Var scoreVar, Var snippetVar, Var fieldVar, Var limitVar, Var boostVar) {
+		private FtsPattern(Var contextVar, Var subjectVar, Var keywordsVar, Var scoreVar, Var snippetVar, Var fieldVar, Var limitVar, Var boostVar) {
+			this.contextVar = contextVar;
 			this.subjectVar = subjectVar;
 			this.keywordsVar = keywordsVar;
 			this.scoreVar = scoreVar;
@@ -301,7 +327,8 @@ public class FtsFederatedService implements FederatedService {
 			this.boostVar = boostVar;
 		}
 
-		private FtsSearchRequest toRequest(BindingSet input) throws QueryEvaluationException {
+		/** Returns null if the search cannot have results. */
+		private FtsSearchRequest toRequest(BindingSet input, Set<String> defaultContexts, Predicate<URI> readable) throws QueryEvaluationException {
 			Value keywordsValue = resolveValue(keywordsVar, input);
 			if (keywordsValue == null) {
 				return null;
@@ -313,6 +340,19 @@ public class FtsFederatedService implements FederatedService {
 				keywords = keywordsValue.stringValue();
 			}
 			if (keywords == null || keywords.isBlank()) {
+				return null;
+			}
+
+			Set<String> contexts = defaultContexts;
+			if (contextVar != null) {
+				Value context = resolveValue(contextVar, input);
+				if (context == null) {
+					throw new QueryEvaluationException("The graph of SERVICE <fts:> patterns must be bound.");
+				}
+				contexts = context instanceof IRI && readable.test(URIs.createURI(context.stringValue()))
+						? Set.of(context.stringValue()) : Set.of();
+			}
+			if (contexts != null && contexts.isEmpty()) {
 				return null;
 			}
 
@@ -354,7 +394,7 @@ public class FtsFederatedService implements FederatedService {
 				iriFilter = subjectValue.stringValue();
 			}
 
-			return new FtsSearchRequest(keywords, field, limit, boost, snippetVar != null, iriFilter);
+			return new FtsSearchRequest(keywords, field, limit, boost, snippetVar != null, iriFilter, contexts);
 		}
 
 		private Value resolveValue(Var var, BindingSet input) {

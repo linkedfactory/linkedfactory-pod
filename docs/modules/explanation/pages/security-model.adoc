@@ -117,6 +117,9 @@ SPARQL queries read measurements through `SERVICE <kvin:>`.
 By default it reads the measurements of the queried model.
 A `GRAPH` pattern inside it can name another model; that model needs `acl:Read` as well, otherwise the pattern finds no measurements.
 
+The full-text search with `SERVICE <fts:>` works in the same way.
+It searches the queried model and the models it imports, or the model named by `GRAPH`, and leaves out all models without `acl:Read`.
+
 The *file service* (`/files`) is not covered by model permissions.
 It does not check permissions per stored file, and restricting the RDF statement that links a file does not restrict the download.
 Protect it at the network level, for example with a reverse proxy that only lets authorised clients reach it.
