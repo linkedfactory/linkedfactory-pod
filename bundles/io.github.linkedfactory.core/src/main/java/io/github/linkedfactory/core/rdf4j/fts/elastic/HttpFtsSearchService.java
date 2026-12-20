@@ -1166,13 +1166,14 @@ public class HttpFtsSearchService implements FtsSearchService {
 			if (status >= 200 && status < 300) {
 				continue;
 			}
-			hasFailedStatus = true;
 			JsonNode error = detail.path("error");
 			if ("delete".equals(operation) && status == 404
 					&& "not_found".equals(detail.path("result").asText())
 					&& (error.isMissingNode() || error.isNull())) {
+				// Elasticsearch does not count this as an error in the errors flag.
 				continue;
 			}
+			hasFailedStatus = true;
 			String reason = error.isMissingNode() || error.isNull() ? detail.toString() : error.toString();
 			failures.add("HTTP " + status + " bulk " + operation + " for " + id + ": " + reason);
 		}

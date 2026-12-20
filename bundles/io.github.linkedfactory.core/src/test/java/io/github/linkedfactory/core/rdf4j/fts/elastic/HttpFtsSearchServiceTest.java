@@ -1782,7 +1782,7 @@ public class HttpFtsSearchServiceTest {
 		JsonNode action = firstBulkAction(requestBody);
 		String operation = action.fieldNames().next();
 		String id = action.path(operation).path("_id").asText();
-		return mapper.writeValueAsString(Map.of("errors", true, "items", List.of(Map.of(operation,
+		return mapper.writeValueAsString(Map.of("errors", false, "items", List.of(Map.of(operation,
 				Map.of("_id", id, "status", 404, "result", "not_found")))));
 	}
 
