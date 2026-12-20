@@ -18,6 +18,8 @@ import java.util.Set;
 
 public class FtsSail extends NotifyingSailWrapper {
 	private static final int REPLAY_BATCH_SIZE = 5000;
+	/** Returns control to the consumer regularly, even if the store has only few literals. */
+	private static final int REPLAY_SCAN_SIZE = 100_000;
 
 	private final FtsIndexUpdateStrategy updateStrategy;
 	private final Path outboxDirectory;
@@ -125,6 +127,11 @@ public class FtsSail extends NotifyingSailWrapper {
 				}
 
 				@Override
+				public boolean canReplayStore() {
+					return true;
+				}
+
+				@Override
 				public void replayStore(FtsIndexUpdateCoordinator.StoreReplayConsumer consumer) throws Exception {
 					FtsSail.this.replayStore(consumer);
 				}
@@ -179,7 +186,8 @@ public class FtsSail extends NotifyingSailWrapper {
 						throw new NoSuchElementException();
 					}
 					Set<Statement> batch = new LinkedHashSet<>();
-					while (batch.size() < REPLAY_BATCH_SIZE && statements.hasNext()) {
+					for (int scanned = 0; scanned < REPLAY_SCAN_SIZE && batch.size() < REPLAY_BATCH_SIZE
+							&& statements.hasNext(); scanned++) {
 						Statement statement = statements.next();
 						if (FtsSailConnection.isIndexedStatement(statement, excludedModels)) {
 							batch.add(statement);

@@ -99,7 +99,8 @@ Check the log for errors from the FTS SAIL; a missing or non-writable `fts:index
 == Index some data
 
 Pod indexes literal values when statements are added to a model.
-Statements that existed before the search layer was configured are not indexed retroactively; re-import those models to index them.
+If the RDF store already contains data, Pod adds it to the index at the first start.
+With `"async"`, this happens in the background, so wait for `FTS index rebuild completed` in the log.
 
 Add a label to test the setup, for example with the update from xref:how-to:use-sparql.adoc#_update_an_asset_description[Update an asset description].
 

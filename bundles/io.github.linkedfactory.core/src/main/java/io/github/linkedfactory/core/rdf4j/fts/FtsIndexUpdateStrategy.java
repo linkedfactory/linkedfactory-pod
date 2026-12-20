@@ -42,6 +42,23 @@ public interface FtsIndexUpdateStrategy extends AutoCloseable {
 		}
 	}
 
+	/**
+	 * Returns whether the index may lack content that is already in the RDF store, for example
+	 * because it is new or because an earlier rebuild was not completed.
+	 */
+	default boolean requiresRebuild() {
+		return false;
+	}
+
+	/**
+	 * Replaces the whole index content with the given update and records the transaction IDs like
+	 * {@link #apply(FtsIndexUpdate, Set)}. Until it has succeeded, {@link #requiresRebuild()} is true,
+	 * also after a restart.
+	 */
+	default void rebuild(FtsIndexUpdate update, Set<String> appliedTransactions) throws FtsIndexUpdateException {
+		apply(update, appliedTransactions);
+	}
+
 	/** Returns the transaction IDs recorded with the last durable index content. */
 	default Set<String> appliedTransactions() {
 		return Set.of();

@@ -365,24 +365,51 @@ public class LuceneFtsIndexTest {
 	}
 
 	@Test
-	public void rejectsAnIndexOfAnIncompatibleVersion() throws Exception {
-		Path oldDir = Files.createTempDirectory("lucene-fts-old-");
-		try (FSDirectory directory = FSDirectory.open(oldDir);
-				IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
-			Document doc = new Document();
-			doc.add(new StringField("subject", "urn:item:1", Field.Store.YES));
-			writer.addDocument(doc);
+	public void discardsTheContentOfAnIndexOfAnIncompatibleVersion() throws Exception {
+		Path oldDir = indexWithFields("subject", "_entry");
+		try (LuceneFtsIndex replaced = new LuceneFtsIndex(oldDir)) {
+			assertFalse(replaced.isComplete());
+			assertTrue(replaced.search(new FtsSearchRequest("fox", null, 10, null, false, null), 10).isEmpty());
+			// Lucene would reject this document if it still knew the former types of the fields.
+			LuceneFtsSearchService service = new LuceneFtsSearchService(replaced);
+			service.addRemoveStatements(Set.of(vf.createStatement(vf.createIRI("urn:new"), vf.createIRI("urn:title"),
+					vf.createLiteral("fox"))), Set.of());
+			service.commit();
+			assertEquals(1, replaced.search(new FtsSearchRequest("fox", null, 10, null, false, null), 10).size());
 		}
+		deleteRecursively(oldDir);
+	}
+
+	@Test
+	public void rejectsAForeignIndexAndLeavesItUnchanged() throws Exception {
+		Path foreignDir = indexWithFields("subject", "body");
 		// The second attempt shows that the first one released the index.
 		for (int attempt = 0; attempt < 2; attempt++) {
 			try {
-				new LuceneFtsIndex(oldDir);
-				throw new AssertionError("Expected the old index to be rejected");
+				new LuceneFtsIndex(foreignDir);
+				throw new AssertionError("Expected the foreign index to be rejected");
 			} catch (IOException expected) {
-				assertTrue(expected.getMessage(), expected.getMessage().contains("incompatible version"));
+				assertTrue(expected.getMessage(), expected.getMessage().contains("was not created by Pod"));
 			}
 		}
-		deleteRecursively(oldDir);
+		try (FSDirectory directory = FSDirectory.open(foreignDir);
+				DirectoryReader reader = DirectoryReader.open(directory)) {
+			assertEquals(1, reader.numDocs());
+		}
+		deleteRecursively(foreignDir);
+	}
+
+	private static Path indexWithFields(String... fields) throws IOException {
+		Path dir = Files.createTempDirectory("lucene-fts-other-");
+		try (FSDirectory directory = FSDirectory.open(dir);
+				IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
+			Document doc = new Document();
+			for (String field : fields) {
+				doc.add(new StringField(field, "fox", Field.Store.YES));
+			}
+			writer.addDocument(doc);
+		}
+		return dir;
 	}
 
 	@Test

@@ -86,6 +86,8 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 	private volatile String lastFailure;
 	private volatile long lastRecoveryDurationMillis;
 	private volatile String lastRecoveryError;
+	// Set while the index has to be rebuilt; the worker does this before it delivers any record.
+	private volatile CommittedTransactions rebuildSource;
 	private volatile boolean started;
 	private volatile boolean closed;
 
@@ -244,6 +246,11 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 				StandardOpenOption.CREATE, StandardOpenOption.WRITE);
 				FileLock ignored = channel.lock()) {
 			recoverRecords(committedTransactions.read());
+			if (strategy.requiresRebuild() && committedTransactions.canReplayStore()) {
+				rebuildSource = committedTransactions;
+			}
+			started = true;
+			signalWorker();
 		} finally {
 			jvmWorkerLock.unlock();
 		}
@@ -321,8 +328,6 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 			Files.deleteIfExists(done);
 		}
 		forceDirectory();
-		started = true;
-		signalWorker();
 	}
 
 	private void activateWithoutScheduling(String transactionId, long sequence) throws IOException {
@@ -486,7 +491,7 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 				workerScheduled.set(false);
 				if (started && !closed) {
 					try {
-						if (!nextDeliverableInOrder(1).isEmpty()) {
+						if (rebuildSource != null || !nextDeliverableInOrder(1).isEmpty()) {
 							signalWorker();
 						}
 					} catch (IOException e) {
@@ -518,6 +523,10 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 		while (!closed) {
 			List<WalRecord> records = List.of();
 			try {
+				if (rebuildSource != null) {
+					rebuild(rebuildSource);
+					retry = 0;
+				}
 				records = nextDeliverableInOrder(
 						strategy.supportsBatches() && singleDeliveries == 0 ? MAX_BATCH_RECORDS : 1);
 				if (records.isEmpty()) {
@@ -538,6 +547,11 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 				forceDirectory();
 				retry = 0;
 			} catch (Exception e) {
+				if (closed && rebuildSource != null) {
+					logger.info("FTS index rebuild was stopped by the shutdown and starts again on the next start "
+							+ "store={}", storeIdentity);
+					return;
+				}
 				if (records.size() > 1 && !records.get(0).isDone()) {
 					singleDeliveries = records.size();
 				}
@@ -569,6 +583,43 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 				}
 			}
 		}
+	}
+
+	/**
+	 * Rebuilds the index from the RDF store while transactions continue to commit. No record is
+	 * delivered in the meantime, so every transaction that the scan may have missed, or seen only
+	 * in part, still has a record. Delivering the records afterwards leads to the correct content,
+	 * also if the scan already contains them, because the last operation on a statement wins.
+	 */
+	private void rebuild(CommittedTransactions source) throws Exception {
+		logger.info("The FTS index is new or incomplete; building it from the RDF store in the background. "
+				+ "Searches may return incomplete results until this is completed. store={}", storeIdentity);
+		long startedAt = System.nanoTime();
+		source.replayStore(operations -> strategy.rebuild(
+				new FtsIndexUpdate("rebuild", 1, () -> stopOnClose(operations.iterator())), Set.of()));
+		rebuildSource = null;
+		lastSuccessfulDeliveryMillis = System.currentTimeMillis();
+		lastFailure = null;
+		logger.info("FTS index rebuild completed store={} durationMs={}",
+				storeIdentity, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt));
+	}
+
+	/** A rebuild can take much longer than the grace period for the shutdown. */
+	private Iterator<FtsIndexOperation> stopOnClose(Iterator<FtsIndexOperation> operations) {
+		return new Iterator<>() {
+			@Override
+			public boolean hasNext() {
+				if (closed) {
+					throw new IllegalStateException("The FTS outbox is closed");
+				}
+				return operations.hasNext();
+			}
+
+			@Override
+			public FtsIndexOperation next() {
+				return operations.next();
+			}
+		};
 	}
 
 	private void deliver(List<WalRecord> records) throws Exception {

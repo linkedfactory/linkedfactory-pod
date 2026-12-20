@@ -12,6 +12,7 @@ import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FieldInfos;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
@@ -77,9 +78,12 @@ public class LuceneFtsIndex implements AutoCloseable {
 	// Predicates, languages and datatypes cannot contain control characters. The value can, so it is
 	// always the last part of an encoded entry.
 	private static final String SEP = "\u0001";
-	private static final String APPLIED_TRANSACTIONS_KEY = "linkedfactory.fts.applied-transactions";
-	private static final String LAYOUT_KEY = "linkedfactory.fts.layout";
+	private static final String COMMIT_DATA_PREFIX = "linkedfactory.fts.";
+	private static final String APPLIED_TRANSACTIONS_KEY = COMMIT_DATA_PREFIX + "applied-transactions";
+	private static final String LAYOUT_KEY = COMMIT_DATA_PREFIX + "layout";
 	private static final String LAYOUT = "subject-context";
+	/** Present if the index contains all content that the RDF store had when it was created. */
+	private static final String COMPLETE_KEY = COMMIT_DATA_PREFIX + "complete";
 	private static final int BATCH_CHUNK_SIZE = 2_000;
 	private static final int LARGE_DOCUMENT_ENTRY_WARNING_THRESHOLD = 10_000;
 	// Equal scores are common for short literals; the subject makes the order of the results stable.
@@ -104,7 +108,8 @@ public class LuceneFtsIndex implements AutoCloseable {
 	private final IndexWriter writer;
 	private final SearcherManager searcherManager;
 	private final Object lock = new Object();
-	private volatile Set<String> appliedTransactions;
+	private volatile Set<String> appliedTransactions = Set.of();
+	private volatile boolean complete;
 
 	/** Identifies a document; the context is null for statements without a model. */
 	public record Key(String subject, String context) {
@@ -129,20 +134,24 @@ public class LuceneFtsIndex implements AutoCloseable {
 		this.directory = FSDirectory.open(indexDir);
 		boolean exists = DirectoryReader.indexExists(directory);
 		if (!exists) {
-			logger.warn("Creating a new, empty Lucene FTS index at {}. If an index previously existed at this "
-					+ "location, its data is gone and nothing will be found by search until the affected models "
-					+ "are re-imported.", indexDir);
+			logger.info("Creating a new Lucene FTS index at {}", indexDir);
 		}
 		this.writer = new IndexWriter(directory, new IndexWriterConfig(analyzer));
 		try {
-			this.appliedTransactions = Set.of();
-			String transactions = commitData(APPLIED_TRANSACTIONS_KEY);
-			if (transactions != null && !transactions.isEmpty()) {
-				appliedTransactions = Set.of(transactions.split(","));
-			}
-			if (exists && !LAYOUT.equals(commitData(LAYOUT_KEY))) {
-				throw new IOException("The Lucene FTS index at " + indexDir + " was written by an incompatible version; "
-						+ "delete the directory and re-import the models");
+			if (LAYOUT.equals(commitData(LAYOUT_KEY))) {
+				String transactions = commitData(APPLIED_TRANSACTIONS_KEY);
+				if (transactions != null && !transactions.isEmpty()) {
+					appliedTransactions = Set.of(transactions.split(","));
+				}
+				complete = commitData(COMPLETE_KEY) != null;
+			} else if (exists) {
+				if (!isFtsIndex()) {
+					throw new IOException("The Lucene index at " + indexDir + " was not created by Pod; "
+							+ "check the configured index directory");
+				}
+				logger.info("Discarding the content of the Lucene FTS index at {}, which was written by an "
+						+ "incompatible version", indexDir);
+				writer.deleteAll();
 			}
 			setCommitData(appliedTransactions);
 			writer.commit();
@@ -187,6 +196,50 @@ public class LuceneFtsIndex implements AutoCloseable {
 				if (changed) {
 					writeDocument(key, entries);
 				}
+			}
+		}
+	}
+
+	/** Protects foreign indexes from being emptied because of a wrong directory. */
+	private boolean isFtsIndex() throws IOException {
+		Iterable<Map.Entry<String, String>> commitData = writer.getLiveCommitData();
+		if (commitData != null) {
+			for (Map.Entry<String, String> entry : commitData) {
+				if (entry.getKey().startsWith(COMMIT_DATA_PREFIX)) {
+					return true;
+				}
+			}
+		}
+		// Earlier versions did not always write commit data.
+		try (DirectoryReader reader = DirectoryReader.open(directory)) {
+			FieldInfos fields = FieldInfos.getMergedFieldInfos(reader);
+			return reader.maxDoc() == 0
+					|| fields.fieldInfo(SUBJECT_FIELD) != null && fields.fieldInfo(ENTRY_FIELD) != null;
+		}
+	}
+
+	/** Returns whether the index has been built completely and can be updated incrementally. */
+	public boolean isComplete() {
+		return complete;
+	}
+
+	/** Every following commit marks the index as incomplete, until {@link #commitComplete(Set)}. */
+	public void markIncomplete() {
+		synchronized (lock) {
+			complete = false;
+			setCommitData(appliedTransactions);
+		}
+	}
+
+	/** Like {@link #commit(Set)}, and marks the index as complete in the same commit. */
+	public void commitComplete(Set<String> transactionIds) throws IOException {
+		synchronized (lock) {
+			complete = true;
+			try {
+				commit(transactionIds);
+			} catch (IOException | RuntimeException e) {
+				markIncomplete();
+				throw e;
 			}
 		}
 	}
@@ -238,9 +291,13 @@ public class LuceneFtsIndex implements AutoCloseable {
 	}
 
 	private void setCommitData(Set<String> transactionIds) {
-		writer.setLiveCommitData(Map.of(
-				LAYOUT_KEY, LAYOUT,
-				APPLIED_TRANSACTIONS_KEY, String.join(",", transactionIds)).entrySet());
+		Map<String, String> commitData = new HashMap<>();
+		commitData.put(LAYOUT_KEY, LAYOUT);
+		commitData.put(APPLIED_TRANSACTIONS_KEY, String.join(",", transactionIds));
+		if (complete) {
+			commitData.put(COMPLETE_KEY, "true");
+		}
+		writer.setLiveCommitData(commitData.entrySet());
 	}
 
 	private String commitData(String key) {
