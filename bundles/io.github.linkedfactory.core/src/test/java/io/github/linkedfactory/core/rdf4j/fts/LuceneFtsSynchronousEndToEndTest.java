@@ -4,6 +4,7 @@ import io.github.linkedfactory.core.rdf4j.fts.config.FtsSailConfig;
 import io.github.linkedfactory.core.rdf4j.fts.config.FtsSailFactory;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.query.QueryLanguage;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
@@ -151,6 +152,40 @@ public class LuceneFtsSynchronousEndToEndTest {
 		}
 
 		assertTrue(searchForFox(repository).isEmpty());
+	}
+
+	@Test
+	public void clearingTheDefaultGraphRemovesOnlyItsLiterals() throws Exception {
+		SailRepository repository = openSynchronousRepository();
+		var vf = repository.getValueFactory();
+		var title = vf.createIRI("urn:title");
+		var inDefault = vf.createIRI("urn:default");
+		var literal = vf.createLiteral("the quick brown fox");
+
+		try (var connection = repository.getConnection()) {
+			connection.add(vf.createIRI("urn:named"), title, literal, vf.createIRI("urn:graph:test"));
+			connection.add(inDefault, title, literal);
+			connection.prepareUpdate(QueryLanguage.SPARQL, "clear default").execute();
+			assertEquals(List.of("urn:named"), searchForFox(repository));
+
+			// An existing literal that is added again before the clear must not stay in the index.
+			connection.add(inDefault, title, literal);
+			connection.begin();
+			connection.add(inDefault, title, literal);
+			connection.clear((Resource) null);
+			connection.commit();
+			assertEquals(List.of("urn:named"), searchForFox(repository));
+
+			connection.begin();
+			connection.clear((Resource) null);
+			connection.add(inDefault, title, literal);
+			connection.commit();
+			assertEquals(Set.of("urn:named", "urn:default"), Set.copyOf(searchForFox(repository)));
+
+			connection.clear(null, vf.createIRI("urn:graph:test"));
+			assertEquals(0, connection.size());
+			assertTrue(searchForFox(repository).isEmpty());
+		}
 	}
 
 	@Test
