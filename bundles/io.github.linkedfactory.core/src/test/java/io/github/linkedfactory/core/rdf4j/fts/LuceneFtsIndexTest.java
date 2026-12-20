@@ -8,6 +8,8 @@ import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SegmentInfos;
+import org.apache.lucene.store.FSDirectory;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -28,6 +30,8 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -313,6 +317,46 @@ public class LuceneFtsIndexTest {
 
 		List<FtsSearchHit> withoutSnippet = searchBackend.search(new FtsSearchRequest("fox", null, 10, null, false, null));
 		assertNull(withoutSnippet.get(0).getSnippet());
+	}
+
+	@Test
+	public void snippetComesFromTheSearchedField() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		commit(Set.of(
+				vf.createStatement(s1, vf.createIRI("urn:title"), vf.createLiteral("the quick fox")),
+				vf.createStatement(s1, vf.createIRI("urn:body"), vf.createLiteral("a lazy fox"))
+		), Set.of());
+
+		FtsSearchHit hit = searchBackend.search(
+				new FtsSearchRequest("fox", "urn:body", 10, null, true, null)).get(0);
+		assertEquals("urn:item:1", hit.getIri());
+		assertTrue(hit.getSnippet().contains("lazy"));
+		assertFalse(hit.getSnippet().contains("quick"));
+	}
+
+	@Test
+	public void updateWithoutEffectDoesNotRewriteDocuments() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		IRI title = vf.createIRI("urn:title");
+		Statement existing = vf.createStatement(s1, title, vf.createLiteral("fox"));
+		Statement missing = vf.createStatement(s1, title, vf.createLiteral("hound"));
+		commit(Set.of(existing), Set.of());
+		List<String> segments = segmentNames();
+
+		commit(Set.of(existing), Set.of(missing));
+		commit(Set.of(), Set.of(vf.createStatement(vf.createIRI("urn:item:2"), title, vf.createLiteral("fox"))));
+		assertEquals(segments, segmentNames());
+		assertEquals(1, searchBackend.search(new FtsSearchRequest("fox", null, 10, null, false, null)).size());
+
+		commit(Set.of(missing), Set.of());
+		assertNotEquals(segments, segmentNames());
+		assertEquals(1, searchBackend.search(new FtsSearchRequest("hound", null, 10, null, false, null)).size());
+	}
+
+	private List<String> segmentNames() throws IOException {
+		try (FSDirectory directory = FSDirectory.open(indexDir)) {
+			return SegmentInfos.readLatestCommit(directory).asList().stream().map(info -> info.info.name).toList();
+		}
 	}
 
 	@Test
