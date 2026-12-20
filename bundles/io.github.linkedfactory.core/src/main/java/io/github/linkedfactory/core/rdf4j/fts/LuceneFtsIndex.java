@@ -1,8 +1,13 @@
 package io.github.linkedfactory.core.rdf4j.fts;
 
+import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.AnalyzerWrapper;
+import org.apache.lucene.analysis.TokenStream;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.analysis.tokenattributes.CharTermAttribute;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.TextField;
@@ -24,12 +29,18 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.SearcherManager;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
 import org.apache.lucene.search.TermQuery;
-import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.grouping.GroupDocs;
+import org.apache.lucene.search.grouping.GroupingSearch;
+import org.apache.lucene.search.grouping.TopGroups;
 import org.apache.lucene.search.highlight.Highlighter;
 import org.apache.lucene.search.highlight.QueryScorer;
+import org.apache.lucene.search.highlight.QueryTermExtractor;
 import org.apache.lucene.search.highlight.SimpleFragmenter;
 import org.apache.lucene.search.highlight.SimpleHTMLFormatter;
+import org.apache.lucene.search.highlight.WeightedTerm;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FSDirectory;
 import org.apache.lucene.util.Bits;
@@ -41,88 +52,139 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeSet;
+import java.util.TreeMap;
 
+/**
+ * Stores one Lucene document per subject and context (model) with all its literals. Keywords can
+ * therefore match different literals of a resource, and a document never mixes the content of
+ * several models. Searches group the matching documents by subject.
+ */
 public class LuceneFtsIndex implements AutoCloseable {
 	private static final Logger logger = LoggerFactory.getLogger(LuceneFtsIndex.class);
 	public static final String SUBJECT_FIELD = "subject";
+	private static final String KEY_FIELD = "_key";
+	private static final String CONTEXT_FIELD = "_context";
 	private static final String ENTRY_FIELD = "_entry";
 	private static final String ALL_TEXT_FIELD = "_all";
-	private static final String CONTEXT_FIELD = "_context";
-	// field/context/language/datatype are an IRI or a BCP 47 language tag, both of which are
-	// grammatically forbidden from containing control characters, so they must never contain
-	// SEP. value has no such restriction, but it is always the last of the 6 split limit
-	// positions in encode()/decodeEntries(), so any SEP characters inside it stay part of the
-	// value instead of being parsed as a field boundary.
-	private static final char SEP = '\u0001';
+	// Predicates, languages and datatypes cannot contain control characters. The value can, so it is
+	// always the last part of an encoded entry.
+	private static final String SEP = "\u0001";
 	private static final String APPLIED_TRANSACTIONS_KEY = "linkedfactory.fts.applied-transactions";
+	private static final String LAYOUT_KEY = "linkedfactory.fts.layout";
+	private static final String LAYOUT = "subject-context";
 	private static final int BATCH_CHUNK_SIZE = 2_000;
 	private static final int LARGE_DOCUMENT_ENTRY_WARNING_THRESHOLD = 10_000;
+	// Equal scores are common for short literals; the subject makes the order of the results stable.
+	private static final Sort GROUP_SORT = new Sort(SortField.FIELD_SCORE,
+			new SortField(SUBJECT_FIELD, SortField.Type.STRING));
 
 	private final Directory directory;
-	private final StandardAnalyzer analyzer = new StandardAnalyzer();
+	private final Analyzer analyzer = new AnalyzerWrapper(Analyzer.PER_FIELD_REUSE_STRATEGY) {
+		private final Analyzer standardAnalyzer = new StandardAnalyzer();
+
+		@Override
+		protected Analyzer getWrappedAnalyzer(String fieldName) {
+			return standardAnalyzer;
+		}
+
+		/** Keeps phrases from matching across the values of a field. */
+		@Override
+		public int getPositionIncrementGap(String fieldName) {
+			return 1_000;
+		}
+	};
 	private final IndexWriter writer;
 	private final SearcherManager searcherManager;
 	private final Object lock = new Object();
 	private volatile Set<String> appliedTransactions;
 
-	public record FieldValue(String field, String value, boolean iri, String context, String language,
-			String datatype) {
+	/** Identifies a document; the context is null for statements without a model. */
+	public record Key(String subject, String context) {
+		private String encode() {
+			return context == null ? subject : subject + SEP + context;
+		}
+	}
+
+	/** A literal of a subject; language and datatype may be null. */
+	public record Entry(String predicate, String value, String language, String datatype) {
+		private String encode() {
+			return String.join(SEP, predicate, language == null ? "" : language, datatype == null ? "" : datatype, value);
+		}
+
+		private static Entry decode(String encoded) {
+			String[] parts = encoded.split(SEP, 4);
+			return new Entry(parts[0], parts[3], emptyToNull(parts[1]), emptyToNull(parts[2]));
+		}
 	}
 
 	public LuceneFtsIndex(Path indexDir) throws IOException {
 		this.directory = FSDirectory.open(indexDir);
-		if (!DirectoryReader.indexExists(directory)) {
+		boolean exists = DirectoryReader.indexExists(directory);
+		if (!exists) {
 			logger.warn("Creating a new, empty Lucene FTS index at {}. If an index previously existed at this "
 					+ "location, its data is gone and nothing will be found by search until the affected models "
 					+ "are re-imported.", indexDir);
 		}
 		this.writer = new IndexWriter(directory, new IndexWriterConfig(analyzer));
-		this.appliedTransactions = readAppliedTransactions(writer);
-		writer.commit();
-		this.searcherManager = new SearcherManager(writer, null);
+		try {
+			this.appliedTransactions = Set.of();
+			String transactions = commitData(APPLIED_TRANSACTIONS_KEY);
+			if (transactions != null && !transactions.isEmpty()) {
+				appliedTransactions = Set.of(transactions.split(","));
+			}
+			if (exists && !LAYOUT.equals(commitData(LAYOUT_KEY))) {
+				throw new IOException("The Lucene FTS index at " + indexDir + " was written by an incompatible version; "
+						+ "delete the directory and re-import the models");
+			}
+			setCommitData(appliedTransactions);
+			writer.commit();
+			this.searcherManager = new SearcherManager(writer, null);
+		} catch (IOException | RuntimeException e) {
+			// Releases the write lock and leaves the index unchanged.
+			try {
+				writer.rollback();
+				directory.close();
+			} catch (IOException closeError) {
+				e.addSuppressed(closeError);
+			}
+			throw e;
+		}
 	}
 
-	public void applyAddRemove(Map<String, List<FieldValue>> added, Map<String, List<FieldValue>> removed) throws IOException {
-		List<String> subjects = new ArrayList<>();
-		Set<String> seen = new LinkedHashSet<>();
-		seen.addAll(added.keySet());
-		seen.addAll(removed.keySet());
-		subjects.addAll(seen);
-		if (subjects.isEmpty()) {
-			return;
-		}
+	public void applyAddRemove(Map<Key, List<Entry>> added, Map<Key, List<Entry>> removed) throws IOException {
+		Set<Key> allKeys = new LinkedHashSet<>(added.keySet());
+		allKeys.addAll(removed.keySet());
+		List<Key> keys = new ArrayList<>(allKeys);
 		synchronized (lock) {
-			for (int start = 0; start < subjects.size(); start += BATCH_CHUNK_SIZE) {
-				List<String> chunk = subjects.subList(start, Math.min(start + BATCH_CHUNK_SIZE, subjects.size()));
-				applyAddRemoveChunk(chunk, added, removed);
+			for (int start = 0; start < keys.size(); start += BATCH_CHUNK_SIZE) {
+				applyAddRemoveChunk(keys.subList(start, Math.min(start + BATCH_CHUNK_SIZE, keys.size())), added, removed);
 			}
 		}
 	}
 
-	private void applyAddRemoveChunk(List<String> chunk, Map<String, List<FieldValue>> added,
-			Map<String, List<FieldValue>> removed) throws IOException {
-		Set<String> chunkSet = new LinkedHashSet<>(chunk);
+	private void applyAddRemoveChunk(List<Key> keys, Map<Key, List<Entry>> added, Map<Key, List<Entry>> removed)
+			throws IOException {
 		try (DirectoryReader reader = DirectoryReader.open(writer)) {
-			Map<String, List<FieldValue>> currentBySubject = readEntriesForSubjects(reader, chunkSet);
-			for (String subject : chunkSet) {
+			Map<Key, Set<Entry>> current = readEntries(reader, keys);
+			for (Key key : keys) {
 				// A subject can have many thousands of entries, so lookups must not scan them.
-				Set<FieldValue> entries = new LinkedHashSet<>(currentBySubject.getOrDefault(subject, List.of()));
+				Set<Entry> entries = current.getOrDefault(key, new LinkedHashSet<>());
 				// Not removeAll(): it would scan the list of removed values for every entry.
 				boolean changed = false;
-				for (FieldValue entry : removed.getOrDefault(subject, List.of())) {
+				for (Entry entry : removed.getOrDefault(key, List.of())) {
 					changed |= entries.remove(entry);
 				}
-				changed |= entries.addAll(added.getOrDefault(subject, List.of()));
+				changed |= entries.addAll(added.getOrDefault(key, List.of()));
 				// Rewriting is expensive, and importing the same data again changes nothing.
 				if (changed) {
-					writeDocument(subject, entries);
+					writeDocument(key, entries);
 				}
 			}
 		}
@@ -139,39 +201,8 @@ public class LuceneFtsIndex implements AutoCloseable {
 			return;
 		}
 		synchronized (lock) {
-			try (DirectoryReader reader = DirectoryReader.open(writer)) {
-				for (LeafReaderContext leafContext : reader.leaves()) {
-					LeafReader leafReader = leafContext.reader();
-					Terms contextTerms = leafReader.terms(CONTEXT_FIELD);
-					if (contextTerms == null) {
-						continue;
-					}
-					Bits liveDocs = leafReader.getLiveDocs();
-					StoredFields storedFields = leafReader.storedFields();
-					Set<Integer> matchingDocIds = new TreeSet<>();
-					TermsEnum termsEnum = contextTerms.iterator();
-					for (String context : contexts) {
-						if (termsEnum.seekExact(new BytesRef(context))) {
-							PostingsEnum postings = termsEnum.postings(null, PostingsEnum.NONE);
-							int docId;
-							while ((docId = postings.nextDoc()) != PostingsEnum.NO_MORE_DOCS) {
-								if (liveDocs == null || liveDocs.get(docId)) {
-									matchingDocIds.add(docId);
-								}
-							}
-						}
-					}
-					for (int docId : matchingDocIds) {
-						Document doc = storedFields.document(docId, Set.of(SUBJECT_FIELD, ENTRY_FIELD));
-						String subject = doc.get(SUBJECT_FIELD);
-						List<FieldValue> entries = decodeEntries(doc.getValues(ENTRY_FIELD));
-						boolean changed = entries.removeIf(entry -> entry.context() != null && contexts.contains(entry.context()));
-						if (changed) {
-							writeDocument(subject, entries);
-						}
-					}
-				}
-			}
+			writer.deleteDocuments(contexts.stream().map(context -> new Term(CONTEXT_FIELD, context))
+					.toArray(Term[]::new));
 		}
 	}
 
@@ -185,8 +216,7 @@ public class LuceneFtsIndex implements AutoCloseable {
 	/** Commits and stores the transaction IDs in the same atomic Lucene commit. */
 	public void commit(Set<String> transactionIds) throws IOException {
 		synchronized (lock) {
-			writer.setLiveCommitData(
-					Map.of(APPLIED_TRANSACTIONS_KEY, String.join(",", transactionIds)).entrySet());
+			setCommitData(transactionIds);
 			writer.commit();
 			appliedTransactions = Set.copyOf(transactionIds);
 		}
@@ -206,65 +236,107 @@ public class LuceneFtsIndex implements AutoCloseable {
 		}
 	}
 
-	private static Set<String> readAppliedTransactions(IndexWriter writer) {
+	private void setCommitData(Set<String> transactionIds) {
+		writer.setLiveCommitData(Map.of(
+				LAYOUT_KEY, LAYOUT,
+				APPLIED_TRANSACTIONS_KEY, String.join(",", transactionIds)).entrySet());
+	}
+
+	private String commitData(String key) {
 		Iterable<Map.Entry<String, String>> commitData = writer.getLiveCommitData();
 		if (commitData != null) {
 			for (Map.Entry<String, String> entry : commitData) {
-				if (APPLIED_TRANSACTIONS_KEY.equals(entry.getKey()) && !entry.getValue().isEmpty()) {
-					return Set.of(entry.getValue().split(","));
+				if (key.equals(entry.getKey())) {
+					return entry.getValue();
 				}
 			}
 		}
-		return Set.of();
+		return null;
 	}
 
+	/** Returns each matching subject once, with the score and snippet of its best-matching model. */
 	public List<FtsSearchHit> search(FtsSearchRequest request) throws Exception {
 		IndexSearcher searcher = searcherManager.acquire();
 		try {
-			String fieldName = request.getField() == null || request.getField().isBlank() ? ALL_TEXT_FIELD : request.getField();
-			SimpleQueryParser parser = new SimpleQueryParser(analyzer, fieldName);
-			Query parsed = parser.parse(request.getKeywords());
+			int maxDoc = searcher.getIndexReader().maxDoc();
+			if (maxDoc == 0) {
+				return List.of();
+			}
+			String field = request.getField() == null || request.getField().isBlank() ? null : request.getField();
+			Query keywords = new SimpleQueryParser(analyzer, field == null ? ALL_TEXT_FIELD : field).parse(request.getKeywords());
 			if (request.getBoost() != null) {
-				parsed = new BoostQuery(parsed, request.getBoost().floatValue());
+				keywords = new BoostQuery(keywords, request.getBoost().floatValue());
 			}
-			Query finalQuery = parsed;
+			BooleanQuery.Builder query = new BooleanQuery.Builder().add(keywords, BooleanClause.Occur.MUST);
 			if (request.getIriFilter() != null && !request.getIriFilter().isBlank()) {
-				finalQuery = new BooleanQuery.Builder()
-						.add(parsed, BooleanClause.Occur.MUST)
-						.add(new TermQuery(new Term(SUBJECT_FIELD, request.getIriFilter())), BooleanClause.Occur.FILTER)
-						.build();
+				query.add(new TermQuery(new Term(SUBJECT_FIELD, request.getIriFilter())), BooleanClause.Occur.FILTER);
 			}
-			int limit = request.getLimit() > 0 ? request.getLimit() : 100;
-			TopDocs topDocs = searcher.search(finalQuery, limit);
+
+			int limit = Math.min(request.getLimit() > 0 ? request.getLimit() : 100, maxDoc);
+			TopGroups<BytesRef> subjects = new GroupingSearch(SUBJECT_FIELD)
+					.setGroupSort(GROUP_SORT)
+					.search(searcher, query.build(), 0, limit);
+
 			Highlighter highlighter = null;
-			// The documents of large subjects are expensive to load completely.
-			Set<String> fieldsToLoad = new HashSet<>();
-			fieldsToLoad.add(SUBJECT_FIELD);
+			Set<String> terms = new HashSet<>();
 			if (request.isIncludeSnippet()) {
-				fieldsToLoad.add(fieldName);
-				highlighter = new Highlighter(new SimpleHTMLFormatter(), new QueryScorer(parsed));
+				highlighter = new Highlighter(new SimpleHTMLFormatter(), new QueryScorer(keywords));
 				highlighter.setTextFragmenter(new SimpleFragmenter(80));
-			}
-			List<FtsSearchHit> hits = new ArrayList<>(topDocs.scoreDocs.length);
-			StoredFields storedFields = searcher.storedFields();
-			for (ScoreDoc scoreDoc : topDocs.scoreDocs) {
-				Document doc = storedFields.document(scoreDoc.doc, fieldsToLoad);
-				String iri = doc.get(SUBJECT_FIELD);
-				String snippet = null;
-				if (highlighter != null) {
-					String text = fieldName.equals(ALL_TEXT_FIELD)
-							? String.join(" ", doc.getValues(ALL_TEXT_FIELD))
-							: doc.get(fieldName);
-					if (text != null && !text.isEmpty()) {
-						snippet = highlighter.getBestFragment(analyzer, fieldName, text);
-					}
+				for (WeightedTerm term : QueryTermExtractor.getTerms(keywords)) {
+					terms.add(term.getTerm());
 				}
-				hits.add(new FtsSearchHit(iri, (double) scoreDoc.score, snippet));
+			}
+			List<FtsSearchHit> hits = new ArrayList<>(subjects.groups.length);
+			StoredFields storedFields = searcher.storedFields();
+			for (GroupDocs<BytesRef> subject : subjects.groups) {
+				ScoreDoc best = subject.scoreDocs()[0];
+				String snippet = highlighter == null ? null
+						: bestSnippet(highlighter, terms, storedFields.document(best.doc, Set.of(ENTRY_FIELD)), field);
+				hits.add(new FtsSearchHit(subject.groupValue().utf8ToString(), (double) best.score, snippet));
 			}
 			return hits;
 		} finally {
 			searcherManager.release(searcher);
 		}
+	}
+
+	/** Returns a fragment of the literal with the most keywords, optionally only of one predicate. */
+	private String bestSnippet(Highlighter highlighter, Set<String> terms, Document doc, String predicate)
+			throws Exception {
+		// Highlighting is expensive, but it is needed only until one literal really matches.
+		Map<Integer, List<String>> valuesByTermCount = new TreeMap<>(Comparator.reverseOrder());
+		for (String encoded : doc.getValues(ENTRY_FIELD)) {
+			Entry entry = Entry.decode(encoded);
+			if (predicate == null || predicate.equals(entry.predicate())) {
+				valuesByTermCount.computeIfAbsent(countTerms(terms, entry.value()), count -> new ArrayList<>())
+						.add(entry.value());
+			}
+		}
+		for (List<String> values : valuesByTermCount.values()) {
+			for (String value : values) {
+				String snippet = highlighter.getBestFragment(analyzer, ALL_TEXT_FIELD, value);
+				if (snippet != null) {
+					return snippet;
+				}
+			}
+		}
+		return null;
+	}
+
+	private int countTerms(Set<String> terms, String value) throws IOException {
+		Set<String> found = new HashSet<>();
+		try (TokenStream tokens = analyzer.tokenStream(ALL_TEXT_FIELD, value)) {
+			CharTermAttribute token = tokens.addAttribute(CharTermAttribute.class);
+			tokens.reset();
+			while (tokens.incrementToken()) {
+				String term = token.toString();
+				if (terms.contains(term)) {
+					found.add(term);
+				}
+			}
+			tokens.end();
+		}
+		return found.size();
 	}
 
 	@Override
@@ -274,30 +346,31 @@ public class LuceneFtsIndex implements AutoCloseable {
 		directory.close();
 	}
 
-	private Map<String, List<FieldValue>> readEntriesForSubjects(DirectoryReader reader, Set<String> subjects) throws IOException {
-		Map<String, List<FieldValue>> result = new HashMap<>();
+	private static Map<Key, Set<Entry>> readEntries(DirectoryReader reader, List<Key> keys) throws IOException {
+		Map<Key, Set<Entry>> result = new HashMap<>();
 		for (LeafReaderContext leafContext : reader.leaves()) {
 			LeafReader leafReader = leafContext.reader();
-			Terms subjectTerms = leafReader.terms(SUBJECT_FIELD);
-			if (subjectTerms == null) {
+			Terms terms = leafReader.terms(KEY_FIELD);
+			if (terms == null) {
 				continue;
 			}
 			Bits liveDocs = leafReader.getLiveDocs();
 			StoredFields storedFields = leafReader.storedFields();
-			TermsEnum termsEnum = subjectTerms.iterator();
-			for (String subject : subjects) {
-				if (result.containsKey(subject)) {
+			TermsEnum termsEnum = terms.iterator();
+			for (Key key : keys) {
+				if (result.containsKey(key) || !termsEnum.seekExact(new BytesRef(key.encode()))) {
 					continue;
 				}
-				if (termsEnum.seekExact(new BytesRef(subject))) {
-					PostingsEnum postings = termsEnum.postings(null, PostingsEnum.NONE);
-					int docId;
-					while ((docId = postings.nextDoc()) != PostingsEnum.NO_MORE_DOCS) {
-						if (liveDocs == null || liveDocs.get(docId)) {
-							Document doc = storedFields.document(docId, Set.of(ENTRY_FIELD));
-							result.put(subject, decodeEntries(doc.getValues(ENTRY_FIELD)));
-							break;
+				PostingsEnum postings = termsEnum.postings(null, PostingsEnum.NONE);
+				int docId;
+				while ((docId = postings.nextDoc()) != PostingsEnum.NO_MORE_DOCS) {
+					if (liveDocs == null || liveDocs.get(docId)) {
+						Set<Entry> entries = new LinkedHashSet<>();
+						for (String encoded : storedFields.document(docId, Set.of(ENTRY_FIELD)).getValues(ENTRY_FIELD)) {
+							entries.add(Entry.decode(encoded));
 						}
+						result.put(key, entries);
+						break;
 					}
 				}
 			}
@@ -305,55 +378,34 @@ public class LuceneFtsIndex implements AutoCloseable {
 		return result;
 	}
 
-	private void writeDocument(String subject, Collection<FieldValue> entries) throws IOException {
-		Term key = new Term(SUBJECT_FIELD, subject);
+	private void writeDocument(Key key, Collection<Entry> entries) throws IOException {
+		Term keyTerm = new Term(KEY_FIELD, key.encode());
 		if (entries.isEmpty()) {
-			writer.deleteDocuments(key);
-		} else {
-			if (entries.size() >= LARGE_DOCUMENT_ENTRY_WARNING_THRESHOLD) {
-				logger.warn("Subject {} now has {} indexed statements in one Lucene document; every further "
-						+ "add or remove on it reads and rewrites all of them. Consider splitting this subject's "
-						+ "data across more subjects if this keeps growing.", subject, entries.size());
-			}
-			writer.updateDocument(key, buildDocument(subject, entries));
+			writer.deleteDocuments(keyTerm);
+			return;
 		}
-	}
-
-	private Document buildDocument(String subject, Collection<FieldValue> entries) {
+		if (entries.size() >= LARGE_DOCUMENT_ENTRY_WARNING_THRESHOLD) {
+			logger.warn("Subject {} now has {} indexed statements in one Lucene document; every further "
+					+ "add or remove on it reads and rewrites all of them. Consider splitting this subject's "
+					+ "data across more subjects if this keeps growing.", key.subject(), entries.size());
+		}
 		Document doc = new Document();
-		doc.add(new StringField(SUBJECT_FIELD, subject, Field.Store.YES));
-		for (FieldValue entry : entries) {
-			doc.add(new StoredField(ENTRY_FIELD, encode(entry)));
-			if (entry.context() != null) {
-				doc.add(new StringField(CONTEXT_FIELD, entry.context(), Field.Store.NO));
-			}
-			if (entry.iri()) {
-				doc.add(new StringField(entry.field(), entry.value(), Field.Store.YES));
-			} else {
-				doc.add(new TextField(entry.field(), entry.value(), Field.Store.YES));
-				doc.add(new TextField(ALL_TEXT_FIELD, entry.value(), Field.Store.YES));
-			}
+		doc.add(new StringField(KEY_FIELD, keyTerm.text(), Field.Store.NO));
+		doc.add(new StringField(SUBJECT_FIELD, key.subject(), Field.Store.NO));
+		// Grouping by subject requires doc values.
+		doc.add(new SortedDocValuesField(SUBJECT_FIELD, new BytesRef(key.subject())));
+		if (key.context() != null) {
+			doc.add(new StringField(CONTEXT_FIELD, key.context(), Field.Store.NO));
 		}
-		return doc;
+		for (Entry entry : entries) {
+			doc.add(new StoredField(ENTRY_FIELD, entry.encode()));
+			doc.add(new TextField(entry.predicate(), entry.value(), Field.Store.NO));
+			doc.add(new TextField(ALL_TEXT_FIELD, entry.value(), Field.Store.NO));
+		}
+		writer.updateDocument(keyTerm, doc);
 	}
 
-	private static String encode(FieldValue entry) {
-		return entry.field() + SEP + (entry.iri() ? '1' : '0') + SEP
-				+ (entry.context() == null ? "" : entry.context()) + SEP
-				+ (entry.language() == null ? "" : entry.language()) + SEP
-				+ (entry.datatype() == null ? "" : entry.datatype()) + SEP
-				+ entry.value();
-	}
-
-	private static List<FieldValue> decodeEntries(String[] raw) {
-		List<FieldValue> result = new ArrayList<>(raw.length);
-		for (String s : raw) {
-			String[] parts = s.split(String.valueOf(SEP), 6);
-			String context = parts[2].isEmpty() ? null : parts[2];
-			String language = parts[3].isEmpty() ? null : parts[3];
-			String datatype = parts[4].isEmpty() ? null : parts[4];
-			result.add(new FieldValue(parts[0], parts[5], "1".equals(parts[1]), context, language, datatype));
-		}
-		return result;
+	private static String emptyToNull(String value) {
+		return value.isEmpty() ? null : value;
 	}
 }

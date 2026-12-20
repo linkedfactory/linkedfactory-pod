@@ -120,7 +120,10 @@ If the subject is already bound, only that resource is searched.
 
 === Results
 
-Each resource appears at most once, represented by its best-scoring literal.
+Each resource appears at most once.
+With `elastic`, it is represented by its best-scoring literal, and all required keywords must match within one literal.
+With `lucene`, it is represented by the best-scoring model that contains it. Required keywords can match different literals of the resource in this model. The snippet comes from the literal with the most keywords.
+A phrase always has to match within one literal.
 Results are ordered by score, highest first.
 
 === Example
@@ -184,13 +187,37 @@ The mapping used in xref:how-to:enable-full-text-search.adoc#_create_the_search_
 
 === Lucene
 
-The embedded Lucene index keeps one document per subject, not per statement.
-Each statement on that subject is one entry in the document; adding, removing, or changing a statement rewrites the whole document with its current set of entries.
-An update that leaves the entries of a subject unchanged, such as importing the same data again, does not rewrite its document.
-Each entry's predicate IRI is the Lucene field that holds its value: literal entries are tokenized and also copied into an internal all-fields field so that a search without `fts:field` matches any predicate; IRI entries are stored as an exact-match field.
-The index tracks each entry's language tag and datatype internally so that literals with the same lexical value but a different language tag or datatype are not confused with each other when a statement is added or removed, but these are not separately searchable fields.
+The index has one document for each combination of subject and model.
+It contains all indexed literals of the subject in this model:
 
-This one-document-per-subject layout is a known, accepted scaling limitation: every statement added, removed, or changed on a subject rewrites that subject's whole document, so update latency grows with how many statements already exist on the subject. `FtsSubjectGrowthBenchmark` measures this cost as a single subject grows from 100 to 10,000 entries. Moving to a per-statement (or chunked) layout to remove this limitation is left for a future change, not this one.
+[cols="1,3",options="header"]
+|===
+|Field |Content
+
+|`subject`
+|Subject IRI or blank node ID.
+
+|`_context`
+|Model IRI. Missing for statements without a model.
+
+|_predicate IRI_
+|Values of this predicate, tokenized with Lucene's `StandardAnalyzer`. Used for searches with `fts:field`.
+
+|`_all`
+|Values of all predicates. Used for searches without `fts:field`.
+
+|`_entry`
+|The statements with their language tags and datatypes. Not searchable.
+
+|`_key`
+|Subject and model, identifies the document.
+|===
+
+Adding, removing, or changing a statement rewrites the document of its subject and model, so updates take longer for subjects with thousands of literals in one model.
+An update that changes nothing, such as importing the same data again, does not rewrite documents.
+
+If the index was written by an incompatible version of Pod, the repository does not start.
+Delete `fts:indexDir` and re-import the models in this case.
 
 By default (`fts:deliveryMode` `"async"`), updates are staged in `fts:outboxDir` and applied by a background worker, same as the Elasticsearch backend; search results reflect a commit only after that worker has delivered it. If several updates are waiting, the worker writes up to 256 of them (at most 8 MiB, unless a single update is larger) to the index in one step, and they become searchable together. With `fts:deliveryMode` `"sync"`, each update is applied directly inside the RDF commit instead: there is no outbox, no background worker, and no delay -- the statement is searchable by the time the commit call returns, and a slow commit naturally throttles further writes instead of queuing them. The index stores which transactions it contains.
 

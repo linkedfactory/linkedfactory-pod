@@ -18,7 +18,7 @@ None of the existing FTS benchmarks combine a real backend, a real `FtsSail`, an
 |The common `FtsSail`/coordinator layer only, against a fake, no-op search service. Measures WAL/coordinator overhead, not real backend indexing cost.
 
 |`FtsSubjectGrowthBenchmark`
-|Lucene-specific per-subject document-rewrite scaling as a single subject's statement count grows (see xref:reference:full-text-search.adoc[]'s note on the one-document-per-subject layout).
+|Lucene-specific per-subject document-rewrite scaling as a single subject's statement count grows (see xref:reference:full-text-search.adoc[]'s description of the documents).
 
 |The four classes below
 |Real backend + real `FtsSail` + real coordinator (sync or async), end to end: commit-to-visibility latency, indexing throughput, concurrent write/search, WAL backlog and drain rate, and recovery timing.

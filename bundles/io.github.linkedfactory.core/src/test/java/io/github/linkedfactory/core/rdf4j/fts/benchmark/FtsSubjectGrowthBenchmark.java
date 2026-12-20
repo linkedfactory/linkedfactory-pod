@@ -33,7 +33,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Measures the latency of adding one more entry to a subject that already holds
- * {@code existingEntries} entries. The one-document-per-subject model reads, decodes and
+ * {@code existingEntries} entries. The index has one document per subject and model and reads, decodes and
  * rewrites a subject's whole document on every update, so this latency grows with the
  * subject's existing entry count; {@link FtsBackendLifecycleBenchmark} and
  * {@link FtsSailBenchmark} only exercise distinct subjects and do not show that growth.

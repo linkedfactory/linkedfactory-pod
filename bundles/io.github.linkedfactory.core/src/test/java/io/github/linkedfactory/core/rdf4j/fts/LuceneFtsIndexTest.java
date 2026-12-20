@@ -2,14 +2,17 @@ package io.github.linkedfactory.core.rdf4j.fts;
 
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.Field;
+import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.StoredField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.document.TextField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.NoMergePolicy;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.store.FSDirectory;
+import org.apache.lucene.util.BytesRef;
 import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Statement;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -256,15 +259,15 @@ public class LuceneFtsIndexTest {
 	@Test
 	public void unrelatedEntriesSurviveWhenASubjectsLivePostingFollowsADeletedOneInTheSameSegment() throws Exception {
 		// Force a Lucene segment where the subject term's postings have a deleted document
-		// before the live one: readEntriesForSubjects must keep scanning past the deleted
+		// before the live one: readEntries must keep scanning past the deleted
 		// posting instead of treating the first match as "this subject has no current entries".
 		java.lang.reflect.Field writerField = LuceneFtsIndex.class.getDeclaredField("writer");
 		writerField.setAccessible(true);
 		IndexWriter rawWriter = (IndexWriter) writerField.get(index);
 		rawWriter.getConfig().setMergePolicy(NoMergePolicy.INSTANCE);
 
-		rawWriter.addDocument(subjectDocument("urn:item:1", "urn:body", "fox"));
-		rawWriter.addDocument(subjectDocument("urn:item:1", "urn:body", "hound"));
+		rawWriter.addDocument(currentDocument("urn:item:1", "urn:body", "fox"));
+		rawWriter.addDocument(currentDocument("urn:item:1", "urn:body", "hound"));
 		rawWriter.commit();
 		try (DirectoryReader nrt = DirectoryReader.open(rawWriter)) {
 			rawWriter.tryDeleteDocument(nrt, 0);
@@ -286,6 +289,100 @@ public class LuceneFtsIndexTest {
 				1, searchBackend.search(new FtsSearchRequest("badger", null, 10, null, false, null)).size());
 		assertEquals("entries added during the same transaction must be searchable",
 				1, searchBackend.search(new FtsSearchRequest("otter", null, 10, null, false, null)).size());
+	}
+
+	@Test
+	public void keywordsMatchAcrossLiteralsOfAResourceButPhrasesDoNot() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		commit(new LinkedHashSet<>(List.of(
+				vf.createStatement(s1, vf.createIRI("urn:title"), vf.createLiteral("strain")),
+				vf.createStatement(s1, vf.createIRI("urn:body"), vf.createLiteral("gauge")))), Set.of());
+
+		assertEquals(1, searchBackend.search(new FtsSearchRequest("+strain +gauge", null, 10, null, false, null)).size());
+		assertEquals(0, searchBackend.search(new FtsSearchRequest("\"strain gauge\"", null, 10, null, false, null)).size());
+	}
+
+	@Test
+	public void keywordsDoNotMatchAcrossModels() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		IRI title = vf.createIRI("urn:title");
+		commit(Set.of(
+				vf.createStatement(s1, title, vf.createLiteral("strain"), vf.createIRI("urn:ctx:a")),
+				vf.createStatement(s1, title, vf.createLiteral("gauge"), vf.createIRI("urn:ctx:b"))), Set.of());
+
+		assertEquals(0, searchBackend.search(new FtsSearchRequest("+strain +gauge", null, 10, null, false, null)).size());
+	}
+
+	@Test
+	public void aResourceInSeveralModelsIsReturnedOnceWithItsBestModel() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		IRI s2 = vf.createIRI("urn:item:2");
+		IRI title = vf.createIRI("urn:title");
+		Set<Statement> adds = new LinkedHashSet<>();
+		for (int i = 0; i < 20; i++) {
+			adds.add(vf.createStatement(s1, title, vf.createLiteral("fox with a much longer description " + i),
+					vf.createIRI("urn:ctx:" + i)));
+		}
+		adds.add(vf.createStatement(s1, title, vf.createLiteral("red fox"), vf.createIRI("urn:ctx:best")));
+		adds.add(vf.createStatement(s2, title, vf.createLiteral("fox next to some other animal"), vf.createIRI("urn:ctx:0")));
+		commit(adds, Set.of());
+
+		List<FtsSearchHit> hits = searchBackend.search(new FtsSearchRequest("fox", null, 2, null, true, null));
+		assertEquals("the limit counts resources, not documents",
+				List.of("urn:item:1", "urn:item:2"), hits.stream().map(FtsSearchHit::getIri).toList());
+		assertEquals("red <B>fox</B>", hits.get(0).getSnippet());
+		assertTrue(hits.get(0).getScore() > hits.get(1).getScore());
+	}
+
+	@Test
+	public void snippetComesFromTheMatchingValueOfAFieldWithSeveralValues() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		IRI title = vf.createIRI("urn:title");
+		commit(new LinkedHashSet<>(List.of(
+				vf.createStatement(s1, title, vf.createLiteral("hound")),
+				vf.createStatement(s1, title, vf.createLiteral("fox")))), Set.of());
+
+		assertEquals("<B>fox</B>", searchBackend.search(
+				new FtsSearchRequest("fox", "urn:title", 10, null, true, null)).get(0).getSnippet());
+	}
+
+	@Test
+	public void snippetComesFromTheLiteralThatMatchesBest() throws Exception {
+		IRI s1 = vf.createIRI("urn:item:1");
+		IRI title = vf.createIRI("urn:title");
+		commit(new LinkedHashSet<>(List.of(
+				vf.createStatement(s1, title, vf.createLiteral("gauge")),
+				vf.createStatement(s1, title, vf.createLiteral("gauge for strain")),
+				vf.createStatement(s1, title, vf.createLiteral("strain gauge")))), Set.of());
+
+		assertEquals("<B>gauge</B> for <B>strain</B>", snippet("strain gauge"));
+		assertEquals("<B>strain</B> <B>gauge</B>", snippet("\"strain gauge\""));
+		assertEquals("<B>gauge</B>", snippet("gau*"));
+	}
+
+	private String snippet(String keywords) throws Exception {
+		return searchBackend.search(new FtsSearchRequest(keywords, null, 10, null, true, null)).get(0).getSnippet();
+	}
+
+	@Test
+	public void rejectsAnIndexOfAnIncompatibleVersion() throws Exception {
+		Path oldDir = Files.createTempDirectory("lucene-fts-old-");
+		try (FSDirectory directory = FSDirectory.open(oldDir);
+				IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig())) {
+			Document doc = new Document();
+			doc.add(new StringField("subject", "urn:item:1", Field.Store.YES));
+			writer.addDocument(doc);
+		}
+		// The second attempt shows that the first one released the index.
+		for (int attempt = 0; attempt < 2; attempt++) {
+			try {
+				new LuceneFtsIndex(oldDir);
+				throw new AssertionError("Expected the old index to be rejected");
+			} catch (IOException expected) {
+				assertTrue(expected.getMessage(), expected.getMessage().contains("incompatible version"));
+			}
+		}
+		deleteRecursively(oldDir);
 	}
 
 	@Test
@@ -629,18 +726,16 @@ public class LuceneFtsIndexTest {
 		searchService.commit();
 	}
 
-	// Mirrors LuceneFtsIndex.encode/buildDocument just enough to seed a raw segment directly.
-	private static final char ENTRY_SEP = '\u0001';
-	private static final String ENTRY_FIELD_NAME = "_entry";
-	private static final String ALL_TEXT_FIELD_NAME = "_all";
-
-	private static Document subjectDocument(String subject, String field, String value) {
+	/** Mirrors LuceneFtsIndex.writeDocument just enough to seed a raw segment directly. */
+	private static Document currentDocument(String subject, String predicate, String value) {
 		Document doc = new Document();
-		doc.add(new StringField(LuceneFtsIndex.SUBJECT_FIELD, subject, Field.Store.YES));
-		doc.add(new StoredField(ENTRY_FIELD_NAME,
-				field + ENTRY_SEP + "0" + ENTRY_SEP + "" + ENTRY_SEP + "" + ENTRY_SEP + "" + ENTRY_SEP + value));
-		doc.add(new TextField(field, value, Field.Store.YES));
-		doc.add(new TextField(ALL_TEXT_FIELD_NAME, value, Field.Store.YES));
+		doc.add(new StringField("_key", subject, Field.Store.NO));
+		doc.add(new StringField("subject", subject, Field.Store.NO));
+		doc.add(new SortedDocValuesField("subject", new BytesRef(subject)));
+		doc.add(new StoredField("_entry",
+				String.join("\u0001", predicate, "", "http://www.w3.org/2001/XMLSchema#string", value)));
+		doc.add(new TextField(predicate, value, Field.Store.NO));
+		doc.add(new TextField("_all", value, Field.Store.NO));
 		return doc;
 	}
 
