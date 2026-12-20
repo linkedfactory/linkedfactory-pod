@@ -72,10 +72,10 @@ Namespace: `http://linkedfactory.github.io/config/sail/fts#`
 |Service IRI |Search server
 
 |`SERVICE <fts:>`
-|`fts:endpoint`
+|`fts:endpoint`, or the index in `fts:indexDir` for the `lucene` backend
 
 |`SERVICE <fts:relative/path>`
-|The relative path resolved against `fts:endpoint`.
+|The relative path resolved against `fts:endpoint`. Only supported by the `elastic` backend; the query fails with `lucene`.
 |===
 
 Absolute URLs such as `SERVICE <fts:http://host:9200>` are rejected.

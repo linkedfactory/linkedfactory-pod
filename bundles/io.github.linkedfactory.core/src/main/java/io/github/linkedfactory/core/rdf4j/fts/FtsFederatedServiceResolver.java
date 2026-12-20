@@ -48,26 +48,30 @@ public class FtsFederatedServiceResolver extends AbstractFederatedServiceResolve
 					+ backendFactories.keySet());
 		}
 		try {
-			return new FtsFederatedService(backendFactory.create(effectiveConfig(serviceUrl)));
+			return new FtsFederatedService(backendFactory.create(effectiveConfig(serviceUrl, backendFactory)));
 		} catch (Exception e) {
 			throw new QueryEvaluationException("Unable to initialize FTS backend '" + backendType + "'", e);
 		}
 	}
 
-	private FtsFederatedServiceConfig effectiveConfig(String serviceUrl) {
+	private FtsFederatedServiceConfig effectiveConfig(String serviceUrl, FtsSearchBackendFactory backendFactory) {
 		return new FtsFederatedServiceConfig(
 				config.getBackend(),
-				endpoint(serviceUrl),
+				endpoint(serviceUrl, backendFactory),
 				config.getSearchPath(),
 				config.isFailOnError(),
 				config.getDefaultLimit());
 	}
 
-	private String endpoint(String serviceUrl) {
+	private String endpoint(String serviceUrl, FtsSearchBackendFactory backendFactory) {
 		String suffix = serviceUrl.substring(FTS.FTS.length()).trim();
 		if (!suffix.isEmpty()) {
 			if (suffix.startsWith("//") || URI.create(suffix).isAbsolute()) {
 				throw new IllegalArgumentException("Absolute FTS service URLs are not allowed: " + serviceUrl);
+			}
+			if (!backendFactory.supportsRelativeServicePaths()) {
+				throw new IllegalArgumentException("The FTS backend '" + backendFactory.backendType()
+						+ "' does not support relative service paths: " + serviceUrl);
 			}
 			return URI.create(config.getEndpoint()).resolve(URI.create(suffix)).toString();
 		}
