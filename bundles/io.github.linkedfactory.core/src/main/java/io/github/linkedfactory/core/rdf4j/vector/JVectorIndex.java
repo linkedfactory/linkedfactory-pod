@@ -81,6 +81,40 @@ public class JVectorIndex implements Closeable {
 		nodeToIri.put(node, subjectIri);
 	}
 
+	/**
+	 * Bulk variant of {@link #upsert}: jVector's {@code addGraphNode} is documented as safe to call
+	 * concurrently from multiple threads (that's the whole point of its internal insert tracking), and the
+	 * library's own README claims linear scaling to at least 32 threads for exactly this case -- many vectors
+	 * ready to insert at once. The single-record {@code upsert} stays {@code synchronized} because it models
+	 * one RDF commit at a time, the real system's actual call pattern; this method is for a known batch.
+	 */
+	public void upsertAll(Map<String, float[]> batch) {
+		for (String subjectIri : batch.keySet()) {
+			Integer existing = iriToNode.get(subjectIri);
+			if (existing != null) {
+				synchronized (this) {
+					markDeleted(existing);
+				}
+			}
+		}
+		Map<String, Integer> assigned = new ConcurrentHashMap<>();
+		batch.entrySet().parallelStream().forEach(entry -> {
+			if (entry.getValue().length != dimension) {
+				throw new IllegalArgumentException(
+						"Expected vector of dimension " + dimension + ", got " + entry.getValue().length);
+			}
+			int node = nextNodeId.getAndIncrement();
+			vectors.put(node, VTS.createFloatVector(entry.getValue()));
+			assigned.put(entry.getKey(), node);
+		});
+		assigned.entrySet().parallelStream()
+				.forEach(entry -> builder.addGraphNode(entry.getValue(), vectors.get(entry.getValue())));
+		assigned.forEach((subjectIri, node) -> {
+			iriToNode.put(subjectIri, node);
+			nodeToIri.put(node, subjectIri);
+		});
+	}
+
 	public synchronized void remove(String subjectIri) {
 		Integer node = iriToNode.remove(subjectIri);
 		if (node == null) {

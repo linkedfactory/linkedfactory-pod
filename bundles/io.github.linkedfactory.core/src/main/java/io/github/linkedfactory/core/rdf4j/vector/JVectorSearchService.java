@@ -46,8 +46,8 @@ public class JVectorSearchService implements VectorSearchService {
 		for (String removed : t.removals) {
 			index.remove(removed);
 		}
-		for (Map.Entry<String, float[]> entry : t.upserts.entrySet()) {
-			index.upsert(entry.getKey(), entry.getValue());
+		if (!t.upserts.isEmpty()) {
+			index.upsertAll(t.upserts);
 		}
 		transaction.remove();
 	}
