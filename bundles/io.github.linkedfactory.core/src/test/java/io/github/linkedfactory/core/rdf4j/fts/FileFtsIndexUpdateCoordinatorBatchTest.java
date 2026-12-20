@@ -214,7 +214,7 @@ public class FileFtsIndexUpdateCoordinatorBatchTest {
 	}
 
 	private static List<String> search(LuceneFtsIndex index, String keywords) throws Exception {
-		return index.search(new FtsSearchRequest(keywords, null, 10, null, false, null)).stream()
+		return index.search(new FtsSearchRequest(keywords, null, 10, null, false, null), 10).stream()
 				.map(FtsSearchHit::getIri).toList();
 	}
 

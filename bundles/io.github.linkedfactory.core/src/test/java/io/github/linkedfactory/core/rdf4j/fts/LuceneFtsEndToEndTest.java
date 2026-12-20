@@ -81,6 +81,40 @@ public class LuceneFtsEndToEndTest {
 		}
 	}
 
+	@Test
+	public void defaultLimitAppliesUnlessTheQuerySetsALimit() throws Exception {
+		FtsSailConfig config = new FtsSailConfig();
+		config.setBackend("lucene");
+		config.setIndexDir(indexDir.toString());
+		config.setDeliveryMode("sync");
+		config.setDefaultLimit(2);
+
+		FtsSail sail = (FtsSail) new FtsSailFactory().getSail(config);
+		sail.setBaseSail(new MemoryStore());
+
+		repository = new SailRepository(sail);
+		resolver = new FtsFederatedServiceResolver(sail.getFederatedServiceConfig());
+		repository.setFederatedServiceResolver(resolver);
+		repository.init();
+
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			connection.begin();
+			for (int i = 0; i < 5; i++) {
+				connection.add(vf.createIRI("urn:item" + i), vf.createIRI("urn:title"), vf.createLiteral("fox " + i));
+			}
+			connection.commit();
+
+			String query = "prefix fts: <fts:> select ?iri where { service <fts:> { ?iri fts:keywords 'fox' %s } }";
+			try (var result = connection.prepareTupleQuery(query.formatted("")).evaluate()) {
+				assertEquals(2, result.stream().count());
+			}
+			try (var result = connection.prepareTupleQuery(query.formatted("; fts:limit 4")).evaluate()) {
+				assertEquals(4, result.stream().count());
+			}
+		}
+	}
+
 	private static void awaitOutboxDrained(FtsSail sail) throws Exception {
 		long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
 		while (sail.getOutboxStatus().recordCount() != 0 && System.nanoTime() < deadline) {

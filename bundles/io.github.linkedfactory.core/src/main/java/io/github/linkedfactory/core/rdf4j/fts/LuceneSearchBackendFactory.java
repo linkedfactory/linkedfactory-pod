@@ -18,6 +18,6 @@ public class LuceneSearchBackendFactory implements FtsSearchBackendFactory {
 	public FtsSearchBackend create(FtsFederatedServiceConfig config) throws Exception {
 		String indexDir = config.getEndpoint();
 		LuceneFtsIndex index = LuceneFtsIndexRegistry.getOrCreate(indexDir);
-		return new LuceneFtsSearchBackend(index, indexDir);
+		return new LuceneFtsSearchBackend(index, indexDir, config.getDefaultLimit());
 	}
 }
