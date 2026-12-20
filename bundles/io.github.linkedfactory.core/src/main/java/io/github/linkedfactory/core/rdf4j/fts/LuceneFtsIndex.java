@@ -42,6 +42,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -114,9 +115,15 @@ public class LuceneFtsIndex implements AutoCloseable {
 				// A subject can have many thousands of entries, so lookups must not scan them.
 				Set<FieldValue> entries = new LinkedHashSet<>(currentBySubject.getOrDefault(subject, List.of()));
 				// Not removeAll(): it would scan the list of removed values for every entry.
-				removed.getOrDefault(subject, List.of()).forEach(entries::remove);
-				entries.addAll(added.getOrDefault(subject, List.of()));
-				writeDocument(subject, entries);
+				boolean changed = false;
+				for (FieldValue entry : removed.getOrDefault(subject, List.of())) {
+					changed |= entries.remove(entry);
+				}
+				changed |= entries.addAll(added.getOrDefault(subject, List.of()));
+				// Rewriting is expensive, and importing the same data again changes nothing.
+				if (changed) {
+					writeDocument(subject, entries);
+				}
 			}
 		}
 	}
@@ -155,7 +162,7 @@ public class LuceneFtsIndex implements AutoCloseable {
 						}
 					}
 					for (int docId : matchingDocIds) {
-						Document doc = storedFields.document(docId);
+						Document doc = storedFields.document(docId, Set.of(SUBJECT_FIELD, ENTRY_FIELD));
 						String subject = doc.get(SUBJECT_FIELD);
 						List<FieldValue> entries = decodeEntries(doc.getValues(ENTRY_FIELD));
 						boolean changed = entries.removeIf(entry -> entry.context() != null && contexts.contains(entry.context()));
@@ -230,14 +237,18 @@ public class LuceneFtsIndex implements AutoCloseable {
 			int limit = request.getLimit() > 0 ? request.getLimit() : 100;
 			TopDocs topDocs = searcher.search(finalQuery, limit);
 			Highlighter highlighter = null;
+			// The documents of large subjects are expensive to load completely.
+			Set<String> fieldsToLoad = new HashSet<>();
+			fieldsToLoad.add(SUBJECT_FIELD);
 			if (request.isIncludeSnippet()) {
+				fieldsToLoad.add(fieldName);
 				highlighter = new Highlighter(new SimpleHTMLFormatter(), new QueryScorer(parsed));
 				highlighter.setTextFragmenter(new SimpleFragmenter(80));
 			}
 			List<FtsSearchHit> hits = new ArrayList<>(topDocs.scoreDocs.length);
 			StoredFields storedFields = searcher.storedFields();
 			for (ScoreDoc scoreDoc : topDocs.scoreDocs) {
-				Document doc = storedFields.document(scoreDoc.doc);
+				Document doc = storedFields.document(scoreDoc.doc, fieldsToLoad);
 				String iri = doc.get(SUBJECT_FIELD);
 				String snippet = null;
 				if (highlighter != null) {
@@ -283,7 +294,7 @@ public class LuceneFtsIndex implements AutoCloseable {
 					int docId;
 					while ((docId = postings.nextDoc()) != PostingsEnum.NO_MORE_DOCS) {
 						if (liveDocs == null || liveDocs.get(docId)) {
-							Document doc = storedFields.document(docId);
+							Document doc = storedFields.document(docId, Set.of(ENTRY_FIELD));
 							result.put(subject, decodeEntries(doc.getValues(ENTRY_FIELD)));
 							break;
 						}

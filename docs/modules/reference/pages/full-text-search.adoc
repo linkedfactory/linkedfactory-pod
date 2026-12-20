@@ -186,6 +186,7 @@ The mapping used in xref:how-to:enable-full-text-search.adoc#_create_the_search_
 
 The embedded Lucene index keeps one document per subject, not per statement.
 Each statement on that subject is one entry in the document; adding, removing, or changing a statement rewrites the whole document with its current set of entries.
+An update that leaves the entries of a subject unchanged, such as importing the same data again, does not rewrite its document.
 Each entry's predicate IRI is the Lucene field that holds its value: literal entries are tokenized and also copied into an internal all-fields field so that a search without `fts:field` matches any predicate; IRI entries are stored as an exact-match field.
 The index tracks each entry's language tag and datatype internally so that literals with the same lexical value but a different language tag or datatype are not confused with each other when a statement is added or removed, but these are not separately searchable fields.
 
