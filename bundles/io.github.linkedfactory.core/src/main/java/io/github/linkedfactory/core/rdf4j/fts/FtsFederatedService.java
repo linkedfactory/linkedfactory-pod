@@ -6,8 +6,8 @@ import org.eclipse.rdf4j.common.iteration.DistinctIteration;
 import org.eclipse.rdf4j.common.iteration.EmptyIteration;
 import org.eclipse.rdf4j.common.iteration.SingletonIteration;
 import org.eclipse.rdf4j.common.iteration.UnionIteration;
-import org.eclipse.rdf4j.model.IRI;
 import org.eclipse.rdf4j.model.Literal;
+import org.eclipse.rdf4j.model.Resource;
 import org.eclipse.rdf4j.model.Value;
 import org.eclipse.rdf4j.model.ValueFactory;
 import org.eclipse.rdf4j.model.impl.SimpleValueFactory;
@@ -80,23 +80,23 @@ public class FtsFederatedService implements FederatedService {
 
 			List<BindingSet> rows = new ArrayList<>(hits.size());
 			for (FtsSearchHit hit : hits) {
-				IRI iriValue;
+				Resource subject;
 				try {
-					iriValue = VF.createIRI(hit.getIri());
+					subject = toResource(hit.getIri());
 				} catch (IllegalArgumentException e) {
 					throw new QueryEvaluationException("Invalid IRI returned by FTS backend: " + hit.getIri(), e);
 				}
 				QueryBindingSet row = new QueryBindingSet(input);
 
-				if (pattern.subjectVar.hasValue() && !pattern.subjectVar.getValue().equals(iriValue)) {
+				if (pattern.subjectVar.hasValue() && !pattern.subjectVar.getValue().equals(subject)) {
 					continue;
 				}
 				if (!pattern.subjectVar.hasValue()) {
 					Value existing = input.getValue(pattern.subjectVar.getName());
-					if (existing != null && !existing.equals(iriValue)) {
+					if (existing != null && !existing.equals(subject)) {
 						continue;
 					}
-					row.setBinding(pattern.subjectVar.getName(), iriValue);
+					row.setBinding(pattern.subjectVar.getName(), subject);
 				}
 
 				if (pattern.scoreVar != null && !pattern.scoreVar.hasValue() && hit.getScore() != null) {
@@ -243,6 +243,13 @@ public class FtsFederatedService implements FederatedService {
 				boost == null ? null : boost.getObjectVar());
 	}
 
+	/** The index stores blank nodes by their ID, which has no colon, unlike every absolute IRI. */
+	private static Resource toResource(String subject) {
+		boolean blankNode = !subject.isEmpty()
+				&& subject.chars().noneMatch(c -> c == ':' || Character.isWhitespace(c));
+		return blankNode ? VF.createBNode(subject) : VF.createIRI(subject);
+	}
+
 	private boolean sameSubject(Var a, Var b) {
 		if (a.hasValue() || b.hasValue()) {
 			return a.hasValue() && b.hasValue() && a.getValue().equals(b.getValue());
@@ -343,7 +350,7 @@ public class FtsFederatedService implements FederatedService {
 
 			String iriFilter = null;
 			Value subjectValue = resolveValue(subjectVar, input);
-			if (subjectValue instanceof IRI) {
+			if (subjectValue instanceof Resource) {
 				iriFilter = subjectValue.stringValue();
 			}
 

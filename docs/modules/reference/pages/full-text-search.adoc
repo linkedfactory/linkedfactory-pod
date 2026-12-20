@@ -93,7 +93,7 @@ Each predicate may appear at most once.
 
 |`fts:keywords`
 |yes
-|Search expression. It is evaluated against the literal value with the configured backend's own query syntax -- Elasticsearch `query_string` for `elastic`, Lucene's `SimpleQueryParser` syntax for `lucene`. The subject binds to the IRIs of matching resources.
+|Search expression. It is evaluated against the literal value with the configured backend's own query syntax -- Elasticsearch `query_string` for `elastic`, Lucene's `SimpleQueryParser` syntax for `lucene`. The subject binds to the matching resources, which are IRIs or blank nodes.
 
 |`fts:score`
 |no
@@ -158,7 +158,7 @@ Each indexed statement becomes one document:
 |SHA-256 hash of the statement, used as document ID.
 
 |`subject`
-|Subject IRI.
+|Subject IRI or blank node ID.
 
 |`predicate`
 |Predicate IRI.
