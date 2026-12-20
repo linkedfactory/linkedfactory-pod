@@ -3,6 +3,7 @@ package io.github.linkedfactory.core.rdf4j.fts;
 import io.github.linkedfactory.core.rdf4j.fts.config.FtsSailConfig;
 import io.github.linkedfactory.core.rdf4j.fts.config.FtsSailFactory;
 import org.eclipse.rdf4j.query.QueryLanguage;
+import org.eclipse.rdf4j.repository.RepositoryConnection;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
 import org.junit.After;
@@ -134,6 +135,44 @@ public class LuceneFtsEndToEndTest {
 			try (var result = tupleQuery.evaluate()) {
 				assertFalse(result.hasNext());
 			}
+		}
+	}
+
+	@Test
+	public void blankNodeSubjectsAreFoundAndJoinWithGraphData() throws Exception {
+		FtsSailConfig config = new FtsSailConfig();
+		config.setBackend("lucene");
+		config.setIndexDir(indexDir.toString());
+		config.setDeliveryMode("sync");
+		FtsSail sail = (FtsSail) new FtsSailFactory().getSail(config);
+		sail.setBaseSail(new MemoryStore());
+		repository = new SailRepository(sail);
+		resolver = new FtsFederatedServiceResolver(sail.getFederatedServiceConfig());
+		repository.setFederatedServiceResolver(resolver);
+		repository.init();
+
+		try (var connection = repository.getConnection()) {
+			var vf = connection.getValueFactory();
+			var title = vf.createIRI("urn:title");
+			var part = vf.createIRI("urn:part");
+			var blankNode = vf.createBNode();
+			connection.begin();
+			connection.add(vf.createIRI("urn:item1"), title, vf.createLiteral("brown fox"));
+			connection.add(vf.createIRI("urn:item1"), part, blankNode);
+			connection.add(blankNode, title, vf.createLiteral("red fox"));
+			connection.commit();
+
+			assertEquals(2, count(connection, "service <fts:> { ?s fts:keywords 'fox' }"));
+			// Both join orders: the subject is bound by the search or before it.
+			assertEquals(1, count(connection, "service <fts:> { ?s fts:keywords 'fox' } ?item <urn:part> ?s"));
+			assertEquals(1, count(connection, "?item <urn:part> ?s service <fts:> { ?s fts:keywords 'fox' ; fts:limit 1 }"));
+		}
+	}
+
+	private static long count(RepositoryConnection connection, String pattern) {
+		try (var result = connection.prepareTupleQuery(
+				"prefix fts: <fts:> select * where { " + pattern + " }").evaluate()) {
+			return result.stream().count();
 		}
 	}
 }
