@@ -255,8 +255,12 @@ public class LuceneFtsIndex implements AutoCloseable {
 		return null;
 	}
 
-	/** Returns each matching subject once, with the score and snippet of its best-matching model. */
-	public List<FtsSearchHit> search(FtsSearchRequest request) throws Exception {
+	/**
+	 * Returns each matching subject once, with the score and snippet of its best-matching model.
+	 *
+	 * @param defaultLimit the maximum number of results if the request has no limit
+	 */
+	public List<FtsSearchHit> search(FtsSearchRequest request, int defaultLimit) throws Exception {
 		IndexSearcher searcher = searcherManager.acquire();
 		try {
 			int maxDoc = searcher.getIndexReader().maxDoc();
@@ -278,7 +282,7 @@ public class LuceneFtsIndex implements AutoCloseable {
 						BooleanClause.Occur.FILTER);
 			}
 
-			int limit = Math.min(request.getLimit() > 0 ? request.getLimit() : 100, maxDoc);
+			int limit = Math.min(request.getLimit() > 0 ? request.getLimit() : defaultLimit, maxDoc);
 			TopGroups<BytesRef> subjects = new GroupingSearch(SUBJECT_FIELD)
 					.setGroupSort(GROUP_SORT)
 					.search(searcher, query.build(), 0, limit);
