@@ -25,6 +25,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -629,11 +630,6 @@ public class FtsSailConnection extends NotifyingSailConnectionWrapper {
 					break;
 				}
 			}
-			for (Operation op : operations) {
-				if (op instanceof AddRemoveOperation) {
-					((AddRemoveOperation) op).optimize();
-				}
-			}
 		}
 
 		boolean hasOperations() {
@@ -713,11 +709,6 @@ public class FtsSailConnection extends NotifyingSailConnectionWrapper {
 				return;
 			}
 			AddRemoveOperation addRemove = (AddRemoveOperation) tail;
-			addRemove.optimize();
-			if (addRemove.isEmpty()) {
-				operations.remove(lastIndex);
-				return;
-			}
 			try {
 				Path spillFile = Files.createTempFile("fts-sail-buffer-", ".bin");
 				try (DataOutputStream out = new DataOutputStream(
@@ -889,23 +880,27 @@ public class FtsSailConnection extends NotifyingSailConnectionWrapper {
 			}
 		}
 
+		/** Collects changes so that the last one decides for each statement; a statement is never in both sets. */
 		static final class AddRemoveOperation implements Operation {
 			private final Set<Statement> added = new LinkedHashSet<>();
 			private final Set<Statement> removed = new LinkedHashSet<>();
+			// The removed statements that were added before within this operation. It is unknown whether
+			// they also existed before that, so neither change may be dropped in favor of the other.
+			private final Set<Statement> removedAfterAdd = new HashSet<>();
 
 			void add(Statement statement) {
+				if (removed.remove(statement) && !removedAfterAdd.remove(statement)) {
+					// Only existing statements are removed, so this restores the initial state.
+					return;
+				}
 				added.add(statement);
 			}
 
 			void remove(Statement statement) {
+				if (added.remove(statement)) {
+					removedAfterAdd.add(statement);
+				}
 				removed.add(statement);
-			}
-
-			void optimize() {
-				Set<Statement> overlap = new LinkedHashSet<>(added);
-				overlap.retainAll(removed);
-				added.removeAll(overlap);
-				removed.removeAll(overlap);
 			}
 
 			boolean isEmpty() {

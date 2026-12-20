@@ -22,6 +22,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -123,6 +124,30 @@ public class LuceneFtsSynchronousEndToEndTest {
 			connection.begin();
 			connection.remove(item, title, literal);
 			connection.commit();
+		}
+
+		assertTrue(searchForFox(repository).isEmpty());
+	}
+
+	@Test
+	public void existingStatementAddedAgainAndRemovedInOneTransactionIsNoLongerFound() throws Exception {
+		SailRepository repository = openSynchronousRepository();
+		var vf = repository.getValueFactory();
+		var title = vf.createIRI("urn:title");
+		var item = vf.createIRI("urn:item1");
+		var literal = vf.createLiteral("the quick brown fox");
+		var graph = vf.createIRI("urn:graph:test");
+
+		try (var connection = repository.getConnection()) {
+			connection.add(item, title, literal, graph);
+			assertEquals(List.of("urn:item1"), searchForFox(repository));
+
+			connection.begin();
+			connection.add(item, title, literal, graph);
+			connection.remove(item, title, literal, graph);
+			connection.commit();
+
+			assertFalse(connection.hasStatement(item, title, literal, false, graph));
 		}
 
 		assertTrue(searchForFox(repository).isEmpty());

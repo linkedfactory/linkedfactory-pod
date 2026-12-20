@@ -128,26 +128,104 @@ public class FtsSailConnectionTest {
 	}
 
 	@Test
-	public void addAndRemoveSameStatementCancelOut() {
+	public void addThenRemoveDeliversTheRemoval() {
+		// The index may already contain the statement, so the removal must not be dropped.
+		assertChanges(List.of(), List.of(true, false), Set.of(), Set.of(changedStatement()));
+		assertChanges(List.of(true), List.of(true, false), Set.of(), Set.of(changedStatement()));
+	}
+
+	@Test
+	public void removeThenAddOfExistingStatementCancelsOut() {
 		RecordingSearchService service = new RecordingSearchService();
 		SailRepository repository = createRepository(service);
 		try (SailRepositoryConnection connection = repository.getConnection()) {
-			Statement stmt = vf.createStatement(
-					vf.createIRI("urn:s1"),
-					vf.createIRI("urn:p1"),
-					vf.createLiteral("value"));
+			connection.add(changedStatement());
+			service.awaitCommits(1);
+			service.addedStatements.clear();
 
+			// The other statement makes sure that the second transaction is delivered.
+			Statement other = vf.createStatement(vf.createIRI("urn:s2"), vf.createIRI("urn:p1"),
+					vf.createLiteral("other"));
 			connection.begin();
-			connection.add(stmt);
-			connection.remove(stmt);
+			connection.remove(changedStatement());
+			connection.add(changedStatement());
+			connection.add(other);
 			connection.commit();
 
-			assertEquals(0, service.addRemoveCount);
-			assertTrue(service.addedStatements.isEmpty());
+			service.awaitCommits(2);
+			assertEquals(Set.of(other), service.addedStatements);
 			assertTrue(service.removedStatements.isEmpty());
 		} finally {
 			repository.shutDown();
 		}
+	}
+
+	@Test
+	public void lastChangeOfStatementDecides() {
+		assertChanges(List.of(), List.of(true, false, true), Set.of(changedStatement()), Set.of());
+		assertChanges(List.of(true), List.of(false, true, false), Set.of(), Set.of(changedStatement()));
+		assertChanges(List.of(), List.of(true, false, true, false), Set.of(), Set.of(changedStatement()));
+	}
+
+	@Test
+	public void changesOfSameStatementInDifferentContextsAreIndependent() {
+		RecordingSearchService service = new RecordingSearchService();
+		SailRepository repository = createRepository(service);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			Statement first = changedStatement();
+			Statement second = vf.createStatement(first.getSubject(), first.getPredicate(), first.getObject(),
+					vf.createIRI("urn:other-context"));
+
+			connection.begin();
+			connection.add(first);
+			connection.add(second);
+			connection.remove(first);
+			connection.commit();
+
+			service.awaitCommits(1);
+			assertEquals(Set.of(second), service.addedStatements);
+			assertEquals(Set.of(first), service.removedStatements);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private Statement changedStatement() {
+		return vf.createStatement(vf.createIRI("urn:s1"), vf.createIRI("urn:p1"), vf.createLiteral("value"),
+				vf.createIRI("urn:context"));
+	}
+
+	/** Adds (true) or removes (false) one statement in a setup and a second transaction and checks the second. */
+	private void assertChanges(List<Boolean> setup, List<Boolean> changes, Set<Statement> added,
+			Set<Statement> removed) {
+		RecordingSearchService service = new RecordingSearchService();
+		SailRepository repository = createRepository(service);
+		try (SailRepositoryConnection connection = repository.getConnection()) {
+			if (!setup.isEmpty()) {
+				applyChanges(connection, setup);
+				service.awaitCommits(1);
+				service.addedStatements.clear();
+				service.removedStatements.clear();
+			}
+			applyChanges(connection, changes);
+			service.awaitCommits(setup.isEmpty() ? 1 : 2);
+			assertEquals(added, service.addedStatements);
+			assertEquals(removed, service.removedStatements);
+		} finally {
+			repository.shutDown();
+		}
+	}
+
+	private void applyChanges(SailRepositoryConnection connection, List<Boolean> changes) {
+		connection.begin();
+		for (boolean add : changes) {
+			if (add) {
+				connection.add(changedStatement());
+			} else {
+				connection.remove(changedStatement());
+			}
+		}
+		connection.commit();
 	}
 
 	@Test
