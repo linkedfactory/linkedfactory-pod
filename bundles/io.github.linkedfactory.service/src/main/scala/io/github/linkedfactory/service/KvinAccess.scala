@@ -1,7 +1,7 @@
 package io.github.linkedfactory.service
 
 import net.enilink.komma.core.{IReference, URI}
-import net.enilink.komma.model.IModelSet
+import net.enilink.komma.model.{IModel, IModelSet}
 import net.enilink.platform.core.security.{ISecureModelSet, SecurityUtil}
 import net.enilink.vocab.acl.WEBACL
 
@@ -44,6 +44,17 @@ object KvinAccess {
       uow.begin()
       try Boolean.box(isAllowed(modelSet, c, agents, Operation.Read)) finally uow.end()
     }).booleanValue
+  }
+
+  /** The contexts of a model and its imports, which are the default graphs of SPARQL queries to this model. */
+  def withImports(model: IModel): util.Set[URI] = {
+    val uow = model.getModelSet.getUnitOfWork
+    uow.begin()
+    try {
+      val contexts = new util.HashSet[URI](model.asInstanceOf[IModel.Internal].getModuleClosure.getReadableGraphs)
+      contexts.add(model.getURI)
+      contexts
+    } finally uow.end()
   }
 
   private def mayChange(mode: IReference): Boolean =

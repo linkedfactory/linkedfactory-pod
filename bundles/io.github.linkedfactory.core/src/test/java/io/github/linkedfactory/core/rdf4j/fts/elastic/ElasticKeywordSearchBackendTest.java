@@ -16,6 +16,7 @@ import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -62,6 +63,17 @@ public class ElasticKeywordSearchBackendTest {
 				.path("term").path("predicate").asText());
 		Assert.assertEquals("urn:item1", payload.path("query").path("bool").path("filter").get(1)
 				.path("term").path("subject").asText());
+		Assert.assertEquals(2, payload.path("query").path("bool").path("filter").size());
+	}
+
+	@Test
+	public void restrictsTheSearchToContexts() throws Exception {
+		ElasticKeywordSearchBackend backend = new ElasticKeywordSearchBackend(endpoint(), "/fts/_search", true, 100);
+		backend.search(new FtsSearchRequest("motor", null, 3, null, false, null, Set.of("urn:model:a")));
+		backend.close();
+
+		JsonNode filter = mapper.readTree(body.get()).path("query").path("bool").path("filter");
+		Assert.assertEquals(mapper.readTree("[{\"terms\":{\"context\":[\"urn:model:a\"]}}]"), filter);
 	}
 
 	@Test

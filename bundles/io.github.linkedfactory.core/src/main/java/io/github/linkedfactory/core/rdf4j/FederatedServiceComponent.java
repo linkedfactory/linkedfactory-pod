@@ -27,6 +27,7 @@ import org.eclipse.rdf4j.sail.StackableSail;
 import org.osgi.service.component.annotations.*;
 
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Predicate;
@@ -66,7 +67,25 @@ public class FederatedServiceComponent {
 		if (repositoryBinding != null) {
 			final Repository repository = repositoryBinding.getProvider().get();
 			if (repository instanceof FederatedServiceResolverClient) {
-				ftsServiceResolver = new FtsFederatedServiceResolver(readFtsFederatedConfig(repository));
+				ContextProvider currentProvider = new ContextProvider() {
+					@Override
+					public URI getContext() {
+						return currentContext();
+					}
+
+					@Override
+					public Set<URI> getQueriedContexts() {
+						ContextProvider provider = contextProvider;
+						return provider == null ? Set.of(Kvin.DEFAULT_CONTEXT) : provider.getQueriedContexts();
+					}
+
+					@Override
+					public Predicate<URI> getReadableContexts() {
+						ContextProvider provider = contextProvider;
+						return provider == null ? context -> true : provider.getReadableContexts();
+					}
+				};
+				ftsServiceResolver = new FtsFederatedServiceResolver(readFtsFederatedConfig(repository), currentProvider);
 				serviceResolver = new BaseFederatedServiceResolver() {
 					@Override
 					protected FederatedService createService(String serviceUrl)
@@ -74,17 +93,7 @@ public class FederatedServiceComponent {
 						if (serviceUrl.startsWith("aas-api:")) {
 							return new AasFederatedService(serviceUrl.replaceFirst("^aas-api:", ""), this::getExecutorService);
 						} else if (serviceUrl.equals("kvin:")) {
-							return new KvinFederatedService(kvin, this::getExecutorService, new ContextProvider() {
-								@Override
-								public URI getContext() {
-									return currentContext();
-								}
-
-								@Override
-								public Predicate<URI> getReadableContexts() {
-									return contextProvider == null ? context -> true : contextProvider.getReadableContexts();
-								}
-							}, false);
+							return new KvinFederatedService(kvin, this::getExecutorService, currentProvider, false);
 						} else if (getKvinServiceUrl(serviceUrl).isPresent()) {
 							String url = getKvinServiceUrl(serviceUrl).get();
 							// the remote endpoint checks the access to its contexts itself

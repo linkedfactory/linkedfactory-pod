@@ -31,6 +31,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.SearcherManager;
 import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.TermInSetQuery;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.grouping.GroupDocs;
 import org.apache.lucene.search.grouping.GroupingSearch;
@@ -270,6 +271,11 @@ public class LuceneFtsIndex implements AutoCloseable {
 			BooleanQuery.Builder query = new BooleanQuery.Builder().add(keywords, BooleanClause.Occur.MUST);
 			if (request.getIriFilter() != null && !request.getIriFilter().isBlank()) {
 				query.add(new TermQuery(new Term(SUBJECT_FIELD, request.getIriFilter())), BooleanClause.Occur.FILTER);
+			}
+
+			if (request.getContexts() != null) {
+				query.add(new TermInSetQuery(CONTEXT_FIELD, request.getContexts().stream().map(BytesRef::new).toList()),
+						BooleanClause.Occur.FILTER);
 			}
 
 			int limit = Math.min(request.getLimit() > 0 ? request.getLimit() : 100, maxDoc);

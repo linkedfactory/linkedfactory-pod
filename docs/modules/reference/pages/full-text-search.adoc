@@ -118,6 +118,23 @@ Each predicate may appear at most once.
 
 If the subject is already bound, only that resource is searched.
 
+=== Models
+
+A search covers the model given with the request and the models it imports.
+A `GRAPH` pattern selects another model instead. Its IRI must be given or already bound:
+
+[source,sparql]
+----
+SERVICE <fts:> {
+  GRAPH <http://example.org/models/sensors> {
+    ?iri fts:keywords "strain gauge" .
+  }
+}
+----
+
+Only models that the caller may read are searched. A model without `acl:Read` has no results.
+Statements without a model are not found.
+
 === Results
 
 Each resource appears at most once.
@@ -182,7 +199,7 @@ Each indexed statement becomes one document:
 |Language tag of the literal, if present.
 |===
 
-The search requires `subject` to be a keyword field in the index.
+The search requires `subject`, `predicate`, and `context` to be keyword fields in the index.
 The mapping used in xref:how-to:enable-full-text-search.adoc#_create_the_search_index[Create the search index] matches these fields.
 
 === Lucene
@@ -240,7 +257,7 @@ Under either delivery mode, if one operation within a multi-operation update fai
 |Removes all documents (`match_all`) or the documents of cleared models (`terms` on `context`).
 
 |`POST {fts:endpoint}{fts:searchPath}`
-|Elasticsearch search request with `query_string` on `value`, optional `term` filters on `predicate` and `subject`, and `collapse` on `subject`.
+|Elasticsearch search request with `query_string` on `value`, a `terms` filter on `context`, optional `term` filters on `predicate` and `subject`, and `collapse` on `subject`.
 |===
 
 Changes are written to `fts:outboxDir` as JSON Lines when a transaction commits and are then sent to the search server.

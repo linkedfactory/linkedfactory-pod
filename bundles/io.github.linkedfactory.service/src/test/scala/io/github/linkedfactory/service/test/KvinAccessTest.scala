@@ -14,8 +14,10 @@ import net.enilink.vocab.rdfs
 import org.junit.Assert.{assertFalse, assertTrue}
 import org.junit.{After, Before, Test}
 
+import java.security.PrivilegedAction
 import java.util
 import java.util.concurrent.Executors
+import javax.security.auth.Subject
 
 class KvinAccessTest {
   private val model = URIs.createURI("http://example.org/model")
@@ -114,5 +116,20 @@ class KvinAccessTest {
     modelSet.dispose()
     modelSet = createModelSet(secure = false)
     Operation.values.foreach(operation => assertTrue(allowed(operation, stranger)))
+  }
+
+  @Test
+  def importedModelsAreIncluded(): Unit = {
+    val imported = URIs.createURI("http://example.org/imported")
+    val unrelated = URIs.createURI("http://example.org/unrelated")
+    modelSet.createModel(imported)
+    modelSet.createModel(unrelated)
+    Subject.doAs(SecurityUtil.SYSTEM_USER_SUBJECT, (() =>
+      modelSet.getModel(model, false).addImport(imported, null)): PrivilegedAction[Unit])
+
+    val contexts = KvinAccess.withImports(modelSet.getModel(model, false))
+    assertTrue(contexts.contains(model))
+    assertTrue(contexts.contains(imported))
+    assertFalse(contexts.contains(unrelated))
   }
 }
