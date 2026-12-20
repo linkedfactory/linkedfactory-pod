@@ -24,11 +24,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -236,9 +238,18 @@ public class FtsSailConnection extends NotifyingSailConnectionWrapper {
 		ensureTransactionUsable();
 		try {
 			List<Statement> journalStatements = collectJournalStatements(null, null, null, contexts);
+			Resource[] namedContexts = contexts == null ? new Resource[0]
+					: Arrays.stream(contexts).filter(Objects::nonNull).toArray(Resource[]::new);
+			boolean clearsAll = contexts == null || contexts.length == 0;
+			if (!clearsAll && namedContexts.length < contexts.length) {
+				// The index can only clear named graphs, so the default graph is removed by statement.
+				collectStatementsForRemoval(null, null, null, new Resource[] { null }, new ArrayList<>());
+			}
 			super.clear(contexts);
 			restoreJournalStatements(journalStatements);
-			buffer.clear(contexts);
+			if (clearsAll || namedContexts.length > 0) {
+				buffer.clear(namedContexts);
+			}
 		} catch (RuntimeException e) {
 			transactionFailed = true;
 			throw e;
@@ -671,8 +682,7 @@ public class FtsSailConnection extends NotifyingSailConnectionWrapper {
 						return new FtsIndexOperation.Clear();
 					}
 					if (operation instanceof ClearContextOperation clear) {
-						return new FtsIndexOperation.ClearContexts(
-								java.util.Arrays.stream(clear.getContexts()).filter(java.util.Objects::nonNull).toList());
+						return new FtsIndexOperation.ClearContexts(List.of(clear.getContexts()));
 					}
 					throw new IllegalStateException("Unsupported operation type: " + operation.getClass().getName());
 				}
