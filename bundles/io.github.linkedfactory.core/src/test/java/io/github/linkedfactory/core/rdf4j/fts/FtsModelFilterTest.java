@@ -5,6 +5,11 @@ import io.github.linkedfactory.core.rdf4j.fts.config.FtsSailConfig;
 import io.github.linkedfactory.core.rdf4j.fts.config.FtsSailFactory;
 import net.enilink.komma.core.URI;
 import net.enilink.komma.core.URIs;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.TermQuery;
+import org.apache.lucene.store.FSDirectory;
 import org.eclipse.rdf4j.query.QueryEvaluationException;
 import org.eclipse.rdf4j.repository.sail.SailRepository;
 import org.eclipse.rdf4j.sail.memory.MemoryStore;
@@ -15,6 +20,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.io.File;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Predicate;
@@ -30,13 +36,15 @@ public class FtsModelFilterTest {
 	public TemporaryFolder folder = new TemporaryFolder();
 	private SailRepository repository;
 	private FtsFederatedServiceResolver resolver;
+	private File indexDir;
 	private Set<URI> queried = Set.of(QUERIED, IMPORTED);
 
 	@Before
 	public void setUp() throws Exception {
 		FtsSailConfig config = new FtsSailConfig();
 		config.setBackend("lucene");
-		config.setIndexDir(folder.newFolder("index").toString());
+		indexDir = folder.newFolder("index");
+		config.setIndexDir(indexDir.toString());
 		config.setDeliveryMode("sync");
 		FtsSail sail = (FtsSail) new FtsSailFactory().getSail(config);
 		sail.setBaseSail(new MemoryStore());
@@ -132,6 +140,14 @@ public class FtsModelFilterTest {
 				search("graph <urn:model:other> { service <fts:> { ?s fts:keywords 'fox' } }", "s"));
 		Assert.assertEquals(List.of(),
 				search("graph <urn:model:secret> { service <fts:> { ?s fts:keywords 'fox' } }", "s"));
+	}
+
+	@Test
+	public void statementsWithoutAModelAreIndexedButNotFound() throws Exception {
+		try (var directory = FSDirectory.open(indexDir.toPath()); var reader = DirectoryReader.open(directory)) {
+			Assert.assertEquals(1, new IndexSearcher(reader).count(new TermQuery(new Term("subject", "urn:item:none"))));
+		}
+		Assert.assertEquals(List.of(), search("service <fts:> { ?s fts:keywords 'without' }", "s"));
 	}
 
 	@Test(expected = QueryEvaluationException.class)

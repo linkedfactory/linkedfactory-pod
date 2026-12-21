@@ -163,8 +163,9 @@ SELECT ?iri ?score ?snippet WHERE {
 
 == Indexing
 
-A statement is indexed if its object is a literal and it belongs to a model (named graph) that is not listed in `fts:excludedModels`.
-Statements without a model and statements with an IRI or blank node as object are not indexed.
+A statement is indexed if its object is a literal and it does not belong to a model (named graph) listed in `fts:excludedModels`.
+Statements with an IRI or blank node as object are not indexed.
+Statements without a model are indexed, but searches through Pod do not find them (see <<_models,Models>>).
 
 === Elasticsearch
 
