@@ -98,6 +98,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 	private static final String FIELD_DATATYPE = "datatype";
 	private static final String FIELD_LANGUAGE = "language";
 	private static final String FIELD_SORT_VALUE = "sortValue";
+	private static final String ELASTIC_PREPARED_SUFFIX = ".elastic-prepared";
 
 	static final String PROP_ENDPOINT = "fts.endpoint";
 	static final String PROP_BULK_PATH = "fts.bulkPath";
@@ -263,7 +264,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 		TransactionState tx = txState.get();
 		try {
 			if (tx != null && !tx.isEmpty()) {
-				if (!tx.prepared || !tx.file.getFileName().toString().equals(transactionId + ".prepared")) {
+				if (!tx.prepared || !tx.file.getFileName().toString().equals(transactionId + ELASTIC_PREPARED_SUFFIX)) {
 					throw new IllegalStateException("Unable to preserve unprepared FTS transaction " + transactionId);
 				}
 				tx.keepPreparedOnFailure();
@@ -325,11 +326,11 @@ public class HttpFtsSearchService implements FtsSearchService {
 			boolean directoryChanged = false;
 			List<Path> preparedFiles;
 			try (var files = Files.list(directory)) {
-				preparedFiles = files.filter(path -> path.getFileName().toString().endsWith(".prepared")).toList();
+				preparedFiles = files.filter(path -> path.getFileName().toString().endsWith(ELASTIC_PREPARED_SUFFIX)).toList();
 			}
 			for (Path prepared : preparedFiles) {
 				String name = prepared.getFileName().toString();
-				String transactionId = name.substring(0, name.length() - ".prepared".length());
+				String transactionId = name.substring(0, name.length() - ELASTIC_PREPARED_SUFFIX.length());
 				if (committedTransactionIds.contains(transactionId)) {
 					activatePrepared(prepared, transactionId);
 				} else {
@@ -1312,7 +1313,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 				Files.createDirectories(outboxDir);
 				if (prepared) {
 					String name = file.getFileName().toString();
-					String preparedTransactionId = name.substring(0, name.length() - ".prepared".length());
+					String preparedTransactionId = name.substring(0, name.length() - ELASTIC_PREPARED_SUFFIX.length());
 					if (transactionId != null && !transactionId.equals(preparedTransactionId)) {
 						throw new IllegalStateException("Prepared FTS transaction ID does not match commit ID");
 					}
@@ -1347,7 +1348,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 			try {
 				Files.createDirectories(outboxDir);
 				forceFile(file);
-				Path target = outboxDir.resolve(transactionId + ".prepared");
+				Path target = outboxDir.resolve(transactionId + ELASTIC_PREPARED_SUFFIX);
 				Files.move(file, target, StandardCopyOption.ATOMIC_MOVE);
 				file = target;
 				prepared = true;
@@ -1367,7 +1368,7 @@ public class HttpFtsSearchService implements FtsSearchService {
 			}
 			if (!prepared) {
 				prepare(outboxDir, transactionId);
-			} else if (!file.getFileName().toString().equals(transactionId + ".prepared")) {
+			} else if (!file.getFileName().toString().equals(transactionId + ELASTIC_PREPARED_SUFFIX)) {
 				throw new IllegalStateException("Prepared FTS transaction ID does not match commit ID");
 			}
 			try {

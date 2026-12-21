@@ -302,7 +302,7 @@ public class HttpFtsSearchServiceTest {
 				vf.createLiteral("x"))), Set.of());
 		interruptedService.prepareCommit(transactionId);
 
-		assertTrue(Files.exists(outboxDir.resolve(transactionId + ".prepared")));
+		assertTrue(Files.exists(outboxDir.resolve(transactionId + ".elastic-prepared")));
 		assertEquals(0, pendingCount(outboxDir));
 		assertEquals(0, requests.get());
 
@@ -314,7 +314,7 @@ public class HttpFtsSearchServiceTest {
 
 		assertEquals(1, requests.get());
 		assertEquals(0, pendingCount(outboxDir));
-		assertFalse(Files.exists(outboxDir.resolve(transactionId + ".prepared")));
+		assertFalse(Files.exists(outboxDir.resolve(transactionId + ".elastic-prepared")));
 	}
 
 	@Test
@@ -329,7 +329,7 @@ public class HttpFtsSearchServiceTest {
 		service.preservePreparedTransaction(transactionId);
 		service.rollback();
 
-		assertTrue(Files.exists(outboxDir.resolve(transactionId + ".prepared")));
+		assertTrue(Files.exists(outboxDir.resolve(transactionId + ".elastic-prepared")));
 		HttpFtsSearchService recovered =
 				new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
 		recovered.recoverCommittedTransactions(Set.of(transactionId));
@@ -337,7 +337,7 @@ public class HttpFtsSearchServiceTest {
 		service.shutdown();
 
 		assertEquals(1, requests.get());
-		assertFalse(Files.exists(outboxDir.resolve(transactionId + ".prepared")));
+		assertFalse(Files.exists(outboxDir.resolve(transactionId + ".elastic-prepared")));
 	}
 
 	@Test
@@ -357,7 +357,7 @@ public class HttpFtsSearchServiceTest {
 
 		assertEquals(1, requests.get());
 		assertEquals(0, pendingCount(outboxDir));
-		assertFalse(Files.exists(outboxDir.resolve(transactionId + ".prepared")));
+		assertFalse(Files.exists(outboxDir.resolve(transactionId + ".elastic-prepared")));
 	}
 
 	@Test
@@ -371,7 +371,7 @@ public class HttpFtsSearchServiceTest {
 				vf.createIRI("urn:p"),
 				vf.createLiteral("x"))), Set.of());
 		service.prepareCommit("transaction-rollback");
-		assertTrue(Files.exists(outboxDir.resolve("transaction-rollback.prepared")));
+		assertTrue(Files.exists(outboxDir.resolve("transaction-rollback.elastic-prepared")));
 
 		service.rollback();
 		service.shutdown();
@@ -385,7 +385,7 @@ public class HttpFtsSearchServiceTest {
 	@Test
 	public void recoveryDiscardsPreparedPayloadsWithoutCommittedRdfMarkers() throws Exception {
 		Path outboxDir = newOutbox();
-		Path prepared = outboxDir.resolve("rolled-back-transaction.prepared");
+		Path prepared = outboxDir.resolve("rolled-back-transaction.elastic-prepared");
 		Files.writeString(prepared, "{\"op\":\"clear\"}\n");
 		HttpFtsSearchService service = new HttpFtsSearchService(endpoint(), "/_bulk", true, outboxDir.toString());
 
