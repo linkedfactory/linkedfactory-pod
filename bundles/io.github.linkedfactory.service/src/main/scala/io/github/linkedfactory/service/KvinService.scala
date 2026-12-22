@@ -248,17 +248,17 @@ class KvinService(path: List[String], currentStore: () => Option[Kvin]) extends 
             val csvPrinter = new CSVPrinter(streamWriter, csvFormat)
 
             // either use supplied properties or properties retrieved from database
-            val propertiesParam = S.param("properties").map(_.split("\\s+").toList)
+            val propertiesParam = Some(uriParams("property", "properties").map(_.toString)).filter(_.nonEmpty)
 
             val itemProperties = valuesMap.map(v => {
-              (propertiesParam openOr v._2.keySet.toList.sorted).map((v._1, _))
+              (propertiesParam getOrElse v._2.keySet.toList.sorted).map((v._1, _))
             }).flatten.toList
 
             // print header row
             csvPrinter.printRecord(("time" :: itemProperties.map(p => s"<${p._1}>@<${p._2}>")).asJava)
 
             var itemData = valuesMap.flatMap(v => {
-              val ps = propertiesParam openOr v._2.keySet.toList.sorted
+              val ps = propertiesParam getOrElse v._2.keySet.toList.sorted
               ps.flatMap(p => v._2.get(p).map(it => (if (it.hasNext) it.next() else null, it)))
             })
 
@@ -347,12 +347,30 @@ class KvinService(path: List[String], currentStore: () => Option[Kvin]) extends 
     })
   }
 
+  /**
+   * Returns the IRIs of all occurrences of the given parameters. Each value may hold several
+   * whitespace-separated IRIs.
+   */
+  protected def uriParams(names: String*): List[URI] = names.toList
+    .flatMap(S.params)
+    .flatMap(_.trim.split("\\s+"))
+    .filter(_.nonEmpty)
+    .flatMap(s => tryo(URIs.createURI(s)))
+    .distinct
+
+  /**
+   * Returns the items named by the <code>item</code> and <code>items</code> parameters, or the item
+   * of the request path if there are none.
+   */
+  protected def requestedItems(path: List[String]): List[URI] = uriParams("item", "items") match {
+    case Nil => List(Data.pathToURI(path))
+    case items => items
+  }
+
   protected def getSingleItem(path: List[String]): URI = S.param("item") flatMap { s => tryo(URIs.createURI(s)) } openOr Data.pathToURI(path)
 
   protected def getValues(path: List[String], limit: Long): IExtendedIterator[KvinTuple] = {
-    val items = (S.param("item") or S.param("items")).map {
-      _.split("\\s+").flatMap { i => tryo(URIs.createURI(i)) }.toList
-    } openOr List(Data.pathToURI(path))
+    val items = requestedItems(path)
 
     val end = S.param("to") flatMap (v => tryo(v.toLong)) openOr KvinTuple.TIME_MAX_VALUE
     val begin = S.param("from") flatMap (v => tryo(v.toLong)) openOr 0L
@@ -364,9 +382,7 @@ class KvinService(path: List[String], currentStore: () => Option[Kvin]) extends 
     val executorService = FederatedServiceComponent.getExecutorService
     val modelUri = contextModelUri
 
-    val properties = (S.param("property") or S.param("properties")).map {
-      _.split("\\s+").flatMap { s => tryo(URIs.createURI(s)) }.toList
-    } openOr Nil
+    val properties = uriParams("property", "properties")
 
     if (limit > 0 && items.size < 5) {
       // for now only optimize case where few items are
@@ -386,9 +402,7 @@ class KvinService(path: List[String], currentStore: () => Option[Kvin]) extends 
   }
 
   protected def getValuesMap(path: List[String], limit: Long): Map[String, Map[String, IExtendedIterator[KvinTuple]]] = {
-    val items = (S.param("item") or S.param("items")).map {
-      _.split("\\s+").flatMap { i => tryo(URIs.createURI(i)) }.toList
-    } openOr List(Data.pathToURI(path))
+    val items = requestedItems(path)
 
     val end = S.param("to") flatMap (v => tryo(v.toLong)) openOr KvinTuple.TIME_MAX_VALUE
     val begin = S.param("from") flatMap (v => tryo(v.toLong)) openOr 0L
@@ -400,9 +414,7 @@ class KvinService(path: List[String], currentStore: () => Option[Kvin]) extends 
     val executorService = FederatedServiceComponent.getExecutorService
     val modelUri = contextModelUri
 
-    val properties = (S.param("property") or S.param("properties")).map {
-      _.split("\\s+").flatMap { s => tryo(URIs.createURI(s)) }.toList
-    } openOr Nil
+    val properties = uriParams("property", "properties")
 
     items.map { item =>
       val is = util.List.of(item)
@@ -417,20 +429,16 @@ class KvinService(path: List[String], currentStore: () => Option[Kvin]) extends 
   }
 
   protected def deleteValues(path: List[String]): JObject = {
-    val items = (S.param("item") or S.param("items")).map {
-      _.split("\\s+").flatMap { i => tryo(URIs.createURI(i)) }.toList
-    } openOr List(Data.pathToURI(path))
+    val items = requestedItems(path)
 
     val end = S.param("to") flatMap (v => tryo(v.toLong)) openOr Long.MaxValue
     val begin = S.param("from") flatMap (v => tryo(v.toLong)) openOr 0L
 
+    val requestedProperties = uriParams("property", "properties")
     val deletedRows = items.foldLeft(0L) {
       case (count: Long, item: URI) =>
-        val properties = {
-          (S.param("property") or S.param("properties")).map {
-            _.split("\\s+").flatMap { s => tryo(URIs.createURI(s)) }.toList
-          } openOr store.properties(item, contextModelUri).toList.asScala
-        }
+        val properties = if (requestedProperties.nonEmpty) requestedProperties
+        else store.properties(item, contextModelUri).toList.asScala
         count + properties.foldLeft(0L) {
           case (count2: Long, property: URI) =>
             count2 + store.delete(item, property, contextModelUri, end, begin)

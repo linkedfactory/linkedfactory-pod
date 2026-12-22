@@ -4,8 +4,8 @@ import com.fasterxml.jackson.databind.{JsonNode, ObjectMapper}
 import com.google.inject.Guice
 import io.github.linkedfactory.core.kvin.{Kvin, KvinListener, KvinTuple}
 import io.github.linkedfactory.core.kvin.leveldb.KvinLevelDb
-import io.github.linkedfactory.core.kvin.util.JsonFormatParser
-import net.enilink.commons.iterator.NiceIterator
+import io.github.linkedfactory.core.kvin.util.{JsonFormatParser, JsonFormatWriter}
+import net.enilink.commons.iterator.{NiceIterator, WrappedIterator}
 import net.enilink.komma.core.{KommaModule, URI, URIs}
 import net.enilink.komma.model.*
 import net.enilink.platform.lift.util.Globals
@@ -291,6 +291,65 @@ class KvinServiceTest {
     val remaining = times()
     assertFalse(remaining.isEmpty)
     assertTrue(remaining.forall(_ < 1675324127192L))
+  }
+
+  private def postTuples(context: URI, tuples: KvinTuple*): Unit = {
+    val json = JsonFormatWriter.toJsonString(WrappedIterator.create(tuples.iterator.asJava))
+    val postReq = new MockHttpServletRequest(baseUrl) {
+      method = "POST"
+      body_=(json, "application/json")
+      override def queryString: String = "model=" + context
+    }
+    assertEquals(200, kvinRest(toReq(postReq))().map(_.toResponse).openOr(null).code)
+  }
+
+  @Test
+  def deleteValuesWithRepeatedItemParameters(): Unit = {
+    val context = URIs.createURI("http://example.org/models/deleteRepeated")
+    createModel(context)
+    val items = List("A", "B", "C").map(n => URIs.createURI("http://example.org/repeated/" + n))
+    val property = URIs.createURI("http://example.org/properties/p")
+    postTuples(context, items.map(i => new KvinTuple(null, i, property, 1000L, 1.0))*)
+
+    val deleteReq = new MockHttpServletRequest(baseUrl) {
+      method = "DELETE"
+      override def queryString: String = "model=" + context +
+        "&item=" + items(0) + "&item=" + items(1) + "&items=" + items(2) + "&property=" + property
+      headers = (("Accept", "application/json" :: Nil) :: Nil).toMap
+    }
+    val response = kvinRest(toReq(deleteReq))().map(_.toResponse).openOr(null)
+    assertEquals(200, response.code)
+    assertEquals(3L, new ObjectMapper().readTree(responseBody(response)).get("deleted").asLong)
+
+    for (item <- items) {
+      assertFalse(item.toString, KvinServiceTest.store.fetch(item, property, context, 0).hasNext)
+    }
+  }
+
+  @Test
+  def getValuesWithRepeatedItemAndPropertyParameters(): Unit = {
+    val context = URIs.createURI("http://example.org/models/getRepeated")
+    createModel(context)
+    val itemA = URIs.createURI("http://example.org/repeated/A")
+    val itemB = URIs.createURI("http://example.org/repeated/B")
+    val p1 = URIs.createURI("http://example.org/properties/p1")
+    val p2 = URIs.createURI("http://example.org/properties/p2")
+    val p3 = URIs.createURI("http://example.org/properties/p3")
+    postTuples(context, (for (i <- List(itemA, itemB); p <- List(p1, p2, p3))
+      yield new KvinTuple(null, i, p, 1000L, 1.0))*)
+
+    val getReq = new MockHttpServletRequest(baseUrl) {
+      method = "GET"
+      parameters = List(("model", context.toString), ("item", itemA.toString), ("item", itemB.toString),
+        ("property", p1.toString), ("properties", p2.toString))
+      headers = (("Accept", "application/json" :: Nil) :: Nil).toMap
+    }
+    val response = kvinRest(toReq(getReq))().map(_.toResponse).openOr(null)
+    assertEquals(200, response.code)
+
+    val tuples = new JsonFormatParser(new ByteArrayInputStream(responseBody(response).getBytes())).parse()
+    val found = tuples.toList.asScala.map(t => (t.item, t.property)).toSet
+    assertEquals(Set((itemA, p1), (itemA, p2), (itemB, p1), (itemB, p2)), found)
   }
 
   @Test
