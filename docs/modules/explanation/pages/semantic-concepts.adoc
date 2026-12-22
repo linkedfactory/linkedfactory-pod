@@ -57,6 +57,7 @@ eniLINK can also find vocabularies on disk: files in the directory set with `net
 
 A query against an asset model also sees the statements of the models it imports.
 Results can therefore contain statements that are not stored in the selected model itself.
+The same holds for measurements that a query reads with `SERVICE <kvin:>`: a model that imports a model with measurements finds them, see xref:reference:sparql-endpoint.adoc[].
 Removing the import removes them from the results again.
 
 An import is not inference.

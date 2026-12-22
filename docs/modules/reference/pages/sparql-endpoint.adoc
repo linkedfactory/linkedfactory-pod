@@ -110,7 +110,9 @@ Write each property as an IRI with the scheme `kvin`, for example `<kvin:time>` 
 
 Values are returned newest first: by descending time, nanoseconds, and sequence number.
 
-The values come from the model given with `model`.
+The values come from the model given with `model` and the models it imports.
+Imported models that the caller may not read are left out.
+Each subject takes its values from one model only: from the model given with `model` if it holds values for the subject, otherwise from the first imported model that does, in alphabetical order of the model IRIs.
 A `GRAPH` pattern inside `SERVICE <kvin:>` reads the values of another model instead.
 If the caller may not read that model, the pattern finds no values.
 
