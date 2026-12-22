@@ -114,7 +114,7 @@ Without credentials, the answer is `401`, or the login page in a browser; a logg
 Only a caller who may read the model but not change it gets `403`.
 
 SPARQL queries read measurements through `SERVICE <kvin:>`.
-By default it reads the measurements of the queried model.
+By default it reads the measurements of the queried model and the models it imports, and leaves out imported models without `acl:Read`.
 A `GRAPH` pattern inside it can name another model; that model needs `acl:Read` as well, otherwise the pattern finds no measurements.
 
 The full-text search with `SERVICE <fts:>` works in the same way.

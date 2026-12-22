@@ -164,6 +164,37 @@ public class KvinEvaluationUtil {
 			int index;
 			BindingSet next;
 			boolean skipProperty;
+			Iterator<IRI> defaultGraphs;
+			final Set<URI> itemsWithValues = new HashSet<>();
+
+			/**
+			 * Fetches the values from the next default graph. Each item takes its values from the first default
+			 * graph that has values for it.
+			 */
+			boolean fetchFromNextDefaultGraph() {
+				if (it != null) {
+					it.close();
+					it = null;
+				}
+				if (defaultGraphs == null) {
+					defaultGraphs = dataset.getDefaultGraphs().iterator();
+				}
+				while (defaultGraphs.hasNext()) {
+					URI contextUri = toKommaUri(defaultGraphs.next());
+					List<URI> remainingItems = items.stream().filter(item -> !itemsWithValues.contains(item)).toList();
+					if (!items.isEmpty() && remainingItems.isEmpty()) {
+						return false;
+					}
+					it = kvin.fetch(remainingItems, properties, contextUri, endFinal, beginFinal, limitFinal, interval, aggregationFunc);
+					if (it.hasNext()) {
+						currentProperty = null;
+						return true;
+					}
+					it.close();
+					it = null;
+				}
+				return false;
+			}
 
 			@Override
 			public boolean hasNext() throws QueryEvaluationException {
@@ -177,15 +208,7 @@ public class KvinEvaluationUtil {
 					if (finalContext[0] != null) {
 						it = kvin.fetch(items, properties, finalContext[0], endFinal, beginFinal, limitFinal, interval, aggregationFunc);
 					} else {
-						for (IRI defaultGraph : dataset.getDefaultGraphs()) {
-							URI contextUri = toKommaUri(defaultGraph);
-							it = kvin.fetch(items, properties, contextUri, endFinal, beginFinal, limitFinal, interval, aggregationFunc);
-							if (it.hasNext()) {
-								break;
-							}
-							it.close();
-							it = null;
-						}
+						fetchFromNextDefaultGraph();
 					}
 				}
 				if (it != null) {
@@ -215,8 +238,20 @@ public class KvinEvaluationUtil {
 			}
 
 			BindingSet computeNext() {
+				do {
+					BindingSet result = computeNextInGraph();
+					if (result != null) {
+						return result;
+					}
+				} while (finalContext[0] == null && fetchFromNextDefaultGraph());
+				close();
+				return null;
+			}
+
+			BindingSet computeNextInGraph() {
 				while (it.hasNext()) {
 					KvinTuple tuple = it.next();
+					itemsWithValues.add(tuple.item);
 					// check if current property is changed
 					if (!tuple.property.equals(currentProperty)) {
 						// reset index
@@ -297,7 +332,6 @@ public class KvinEvaluationUtil {
 					}
 					return newBs;
 				}
-				close();
 				return null;
 			}
 

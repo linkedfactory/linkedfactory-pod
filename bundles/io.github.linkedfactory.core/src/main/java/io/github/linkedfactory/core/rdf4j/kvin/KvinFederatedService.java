@@ -102,8 +102,16 @@ public class KvinFederatedService implements FederatedService {
         SimpleDataset dataset = new SimpleDataset();
         Predicate<URI> readableContexts = context -> true;
         if (this.contextProvider != null) {
-            dataset.addDefaultGraph(vf.createIRI(this.contextProvider.getContext().toString()));
+            URI context = this.contextProvider.getContext();
             readableContexts = this.contextProvider.getReadableContexts();
+            // the model of the request comes first, so that its values take precedence over those of imported models
+            dataset.addDefaultGraph(vf.createIRI(context.toString()));
+            this.contextProvider.getQueriedContexts().stream()
+                    .filter(c -> !c.equals(context))
+                    .filter(readableContexts)
+                    .map(URI::toString)
+                    .sorted()
+                    .forEach(c -> dataset.addDefaultGraph(vf.createIRI(c)));
         }
         EvaluationStrategy strategy = new KvinEvaluationStrategy(kvin, executorService, scanner, vf, dataset, null,
                 valueToData, readableContexts);
