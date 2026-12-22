@@ -430,6 +430,26 @@ public class FtsSailConcurrentWritersTest {
 	}
 
 	@Test
+	public void recoveryIgnoresElasticsearchPreparedPayload() throws Exception {
+		Path outbox = temporaryFolder.newFolder("elasticsearch-payload-outbox").toPath();
+		Files.writeString(outbox.resolve(".store-identity"),
+				"elasticsearch-payload-store", java.nio.charset.StandardCharsets.UTF_8);
+		Path elasticPayload = outbox.resolve("elasticsearch-update.prepared");
+		Files.writeString(elasticPayload, "{\"op\":\"clear\"}\n");
+		RecordingIndexStrategy strategy = new RecordingIndexStrategy();
+		FileFtsIndexUpdateCoordinator coordinator = new FileFtsIndexUpdateCoordinator(
+				outbox, "elasticsearch-payload-store", strategy, ignored -> {
+				});
+		try {
+			coordinator.recover(Set.of());
+			assertTrue(Files.exists(elasticPayload));
+			assertEquals(0, coordinator.status().recordCount());
+		} finally {
+			coordinator.close();
+		}
+	}
+
+	@Test
 	public void recoveryResumesAfterFilesystemFailureDuringPreparedRecordTransitions() throws Exception {
 		Path outbox = temporaryFolder.newFolder("partial-transition-recovery-outbox").toPath();
 		String firstId = "partial-transition-first";

@@ -269,6 +269,9 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 			for (Path file : files.toList()) {
 				String name = file.getFileName().toString();
 				if (name.endsWith(".prepared")) {
+					if (!isFtsWalRecord(file)) {
+						continue;
+					}
 					String transactionId = name.substring(0, name.length() - ".prepared".length());
 					validateTransaction(file, transactionId);
 					long sequence = readSequence(file);
@@ -430,7 +433,8 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 		}
 		for (Path path : paths) {
 			String name = path.getFileName().toString();
-			boolean record = name.endsWith(".prepared") || name.endsWith(".pending") || name.endsWith(".done");
+			boolean record = (name.endsWith(".prepared") && isFtsWalRecord(path))
+					|| name.endsWith(".pending") || name.endsWith(".done");
 			// Records are counted by their listed names, so the counts are a consistent snapshot even if
 			// the worker renames or removes a file before its details are read below.
 			if (record) {
@@ -681,7 +685,8 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 		try (var files = Files.list(directory)) {
 			var iterator = files.filter(path -> {
 				String name = path.getFileName().toString();
-				return name.endsWith(".pending") || name.endsWith(".prepared") || name.endsWith(".done");
+				return name.endsWith(".pending") || name.endsWith(".done")
+						|| (name.endsWith(".prepared") && isFtsWalRecord(path));
 			}).iterator();
 			while (iterator.hasNext()) {
 				Path state = iterator.next();
@@ -935,6 +940,21 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 		throw new IOException("Invalid RDF value in FTS WAL");
 	}
 
+	private boolean isFtsWalRecord(Path file) {
+		try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+			JsonNode header = MAPPER.readTree(reader.readLine());
+			String name = file.getFileName().toString();
+			String transactionId = name.substring(0, name.length() - ".prepared".length());
+			return header != null && header.isObject()
+					&& header.path("version").asInt(-1) == 1
+					&& transactionId.equals(header.path("transactionId").asText())
+					&& storeIdentity.equals(header.path("storeIdentity").asText())
+					&& header.path("sequence").asLong(-1) > 0;
+		} catch (IOException | RuntimeException e) {
+			return false;
+		}
+	}
+
 	private void validateTransaction(Path file, String transactionId) throws IOException {
 		try (BufferedReader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
 			JsonNode header = MAPPER.readTree(reader.readLine());
@@ -1072,6 +1092,7 @@ public final class FileFtsIndexUpdateCoordinator implements FtsIndexUpdateCoordi
 	private void assertNoUnresolvedPreparedRecords() throws IOException {
 		try (var files = Files.list(directory)) {
 			Path unresolved = files.filter(path -> path.getFileName().toString().endsWith(".prepared"))
+					.filter(this::isFtsWalRecord)
 					.findFirst().orElse(null);
 			if (unresolved != null) {
 				throw new IOException("FTS WAL requires recovery before accepting later commits: " + unresolved);
