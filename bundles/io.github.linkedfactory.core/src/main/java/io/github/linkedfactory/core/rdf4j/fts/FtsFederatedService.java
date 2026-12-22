@@ -28,6 +28,7 @@ import org.eclipse.rdf4j.query.algebra.helpers.collectors.StatementPatternCollec
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -79,7 +80,7 @@ public class FtsFederatedService implements FederatedService {
 		FtsPattern pattern = extractPattern(service);
 		Predicate<URI> readable = contextProvider == null ? context -> true : contextProvider.getReadableContexts();
 		Set<String> defaultContexts = contextProvider == null ? null
-				: contextProvider.getQueriedContexts().stream().filter(readable).map(URI::toString)
+				: contextProvider.getQueriedContexts().stream().filter(Objects::nonNull).filter(readable).map(URI::toString)
 						.collect(Collectors.toSet());
 		List<CloseableIteration<BindingSet>> resultIters = new ArrayList<>();
 		while (bindings.hasNext()) {

@@ -133,7 +133,7 @@ SERVICE <fts:> {
 ----
 
 Only models that the caller may read are searched. A model without `acl:Read` has no results.
-Statements without a model are not found.
+Statements without a model are not found, even when the query's default graphs include the unnamed graph.
 
 === Results
 

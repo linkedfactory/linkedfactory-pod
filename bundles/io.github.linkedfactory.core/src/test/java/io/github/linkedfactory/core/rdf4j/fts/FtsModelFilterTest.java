@@ -15,7 +15,9 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
 
@@ -54,7 +56,7 @@ public class FtsModelFilterTest {
 
 			@Override
 			public Predicate<URI> getReadableContexts() {
-				return context -> !SECRET.equals(context);
+				return context -> !SECRET.equals(Objects.requireNonNull(context));
 			}
 		});
 		repository.setFederatedServiceResolver(resolver);
@@ -114,6 +116,19 @@ public class FtsModelFilterTest {
 		Assert.assertEquals(List.of("queried"), search("service <fts:> { ?s fts:keywords 'fox' }", "s"));
 		queried = Set.of(SECRET);
 		Assert.assertEquals(List.of(), search("service <fts:> { ?s fts:keywords 'fox' }", "s"));
+	}
+
+	@Test
+	public void unnamedGraphDoesNotBypassModelFiltering() {
+		queried = new HashSet<>(Set.of(QUERIED, SECRET));
+		queried.add(null);
+		Assert.assertEquals(List.of("queried"), search("service <fts:> { ?s fts:keywords 'fox' }", "s"));
+
+		queried = new HashSet<>();
+		queried.add(null);
+		Assert.assertEquals(List.of(), search("service <fts:> { ?s fts:keywords 'fox' }", "s"));
+		Assert.assertEquals(List.of("other"),
+				search("service <fts:> { graph <urn:model:other> { ?s fts:keywords 'fox' } }", "s"));
 	}
 
 	@Test
