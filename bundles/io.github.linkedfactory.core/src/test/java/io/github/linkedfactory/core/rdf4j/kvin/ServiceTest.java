@@ -183,6 +183,66 @@ public class ServiceTest {
 		}
 	}
 
+	/**
+	 * Adds two records with the link fields <code>p:product</code> and <code>p:material</code>.
+	 * Only the record at {@link #START_TIME} refers to <code>http://example.org/productA</code>.
+	 */
+	void addLinkRecords() {
+		URI item = URIs.createURI("http://example.org/line1");
+		URI product = URIs.createURI("p:product");
+		URI material = URIs.createURI("p:material");
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, item, valueProperty, START_TIME, 0,
+				new Record(product, URIs.createURI("http://example.org/productA"))
+						.append(new Record(material, URIs.createURI("http://example.org/materialX")))));
+		store.put(new KvinTuple(Kvin.DEFAULT_CONTEXT, item, valueProperty, START_TIME + 10, 0,
+				new Record(product, URIs.createURI("http://example.org/productB"))
+						.append(new Record(material, URIs.createURI("http://example.org/materialX")))));
+	}
+
+	List<BindingSet> evaluateLinkQuery(String values, String recordPattern) {
+		String queryStr = """
+				select ?time ?anyField where { %s service <kvin:> {
+				<http://example.org/line1> <property:value> [ <kvin:limit> 0 ; <kvin:time> ?time ; <kvin:value> ?record ] .
+				%s
+				} }""".formatted(values, recordPattern);
+		try (RepositoryConnection conn = repository.getConnection()) {
+			TupleQuery query = conn.prepareTupleQuery(QueryLanguage.SPARQL, queryStr, "http://example.org/");
+			try (TupleQueryResult r = query.evaluate()) {
+				return r.stream().toList();
+			}
+		}
+	}
+
+	@Test
+	public void recordVariableFieldWithFixedObjectTest() {
+		addLinkRecords();
+		List<BindingSet> results = evaluateLinkQuery("", "?record ?anyField <http://example.org/productA>");
+
+		Assert.assertEquals(1, results.size());
+		Assert.assertEquals(START_TIME, longValue(results.get(0), "time"));
+		Assert.assertEquals("p:product", results.get(0).getValue("anyField").stringValue());
+	}
+
+	@Test
+	public void recordVariableFieldWithBoundObjectTest() {
+		addLinkRecords();
+		List<BindingSet> results = evaluateLinkQuery("values ?entity { <http://example.org/productA> }",
+				"?record ?anyField ?entity");
+
+		Assert.assertEquals(1, results.size());
+		Assert.assertEquals(START_TIME, longValue(results.get(0), "time"));
+		Assert.assertEquals("p:product", results.get(0).getValue("anyField").stringValue());
+	}
+
+	@Test
+	public void recordVariableFieldWithVariableObjectTest() {
+		addLinkRecords();
+		List<BindingSet> results = evaluateLinkQuery("", "?record ?anyField ?fieldValue");
+
+		// two records with two fields each
+		Assert.assertEquals(4, results.size());
+	}
+
 	@Test
 	public void jsonTest() {
 		List<KvinTuple> data = addRecords(2, 10);

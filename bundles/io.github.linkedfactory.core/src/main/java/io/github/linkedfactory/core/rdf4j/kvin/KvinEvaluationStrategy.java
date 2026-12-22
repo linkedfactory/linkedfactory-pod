@@ -117,23 +117,39 @@ public class KvinEvaluationStrategy extends DefaultEvaluationStrategy {
             } else {
                 Iterator<Record> it = ((Record) data).iterator();
                 Var variable = stmt.getObjectVar();
+                Value objValue = DefaultEvaluationStrategy.getVarValue(variable, bs);
                 return new AbstractCloseableIteration<>() {
+                    BindingSet next = null;
+
                     @Override
                     protected void handleClose() {
                     }
 
                     @Override
                     public boolean hasNext() throws QueryEvaluationException {
-                        return it.hasNext();
+                        while (next == null && it.hasNext()) {
+                            Record r = it.next();
+                            Value fieldValue = Conversions.toRdfValue(r.getValue(), vf);
+                            if (objValue == null || objValue.equals(fieldValue)) {
+                                CompositeBindingSet newBs = new CompositeBindingSet(bs);
+                                newBs.addBinding(stmt.getPredicateVar().getName(), Conversions.toRdfValue(r.getProperty(), vf));
+                                if (objValue == null) {
+                                    newBs.addBinding(variable.getName(), fieldValue);
+                                }
+                                next = newBs;
+                            }
+                        }
+                        return next != null;
                     }
 
                     @Override
                     public BindingSet next() throws QueryEvaluationException {
-                        Record r = it.next();
-                        CompositeBindingSet newBs = new CompositeBindingSet(bs);
-                        newBs.addBinding(stmt.getPredicateVar().getName(), Conversions.toRdfValue(r.getProperty(), vf));
-                        newBs.addBinding(variable.getName(), Conversions.toRdfValue(r.getValue(), vf));
-                        return newBs;
+                        if (!hasNext()) {
+                            throw new QueryEvaluationException("No such element");
+                        }
+                        BindingSet result = next;
+                        next = null;
+                        return result;
                     }
 
                     @Override
