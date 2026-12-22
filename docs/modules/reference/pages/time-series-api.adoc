@@ -92,6 +92,10 @@ See xref:explanation:security-model.adoc[] for how permissions are granted.
 |Aggregation operator passed to the configured value store. Verify supported operators for that implementation.
 |===
 
+`item`, `items`, `property`, and `properties` may be repeated, and both names of a pair may be combined.
+The request uses all IRIs from all occurrences, so `item=A&item=B` selects the same items as `item=A%20B`.
+This applies to DELETE as well.
+
 An invalid or non-positive `limit` falls back to the default without an error.
 The limit applies to each series separately, not to the whole response.
 Values are read from the end of the time range backwards, so a limit returns the newest values.
