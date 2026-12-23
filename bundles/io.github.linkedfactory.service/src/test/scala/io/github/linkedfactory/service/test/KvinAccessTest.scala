@@ -1,6 +1,9 @@
 package io.github.linkedfactory.service.test
 
 import com.google.inject.Guice
+import io.github.linkedfactory.core.rdf4j.ContextProvider
+import io.github.linkedfactory.core.rdf4j.fts.{FtsFederatedServiceResolver, FtsSail}
+import io.github.linkedfactory.core.rdf4j.fts.config.{FtsSailConfig, FtsSailFactory}
 import io.github.linkedfactory.service.KvinAccess
 import io.github.linkedfactory.service.KvinAccess.Operation
 import net.enilink.komma.core.{IReference, KommaModule, LinkedHashGraph, URI, URIs}
@@ -11,12 +14,16 @@ import net.enilink.vocab.acl.{Authorization, WEBACL}
 import net.enilink.vocab.foaf.Agent
 import net.enilink.vocab.rdf.RDF
 import net.enilink.vocab.rdfs
-import org.junit.Assert.{assertFalse, assertTrue}
-import org.junit.{After, Before, Test}
+import org.eclipse.rdf4j.repository.sail.SailRepository
+import org.eclipse.rdf4j.sail.memory.MemoryStore
+import org.junit.Assert.{assertEquals, assertFalse, assertTrue}
+import org.junit.rules.TemporaryFolder
+import org.junit.{After, Before, Rule, Test}
 
 import java.security.PrivilegedAction
 import java.util
 import java.util.concurrent.Executors
+import java.util.function.Predicate
 import javax.security.auth.Subject
 
 class KvinAccessTest {
@@ -29,9 +36,14 @@ class KvinAccessTest {
 
   private var modelSet: IModelSet = null
 
-  private def createModelSet(secure: Boolean): IModelSet = {
+  @Rule
+  def folder: TemporaryFolder = temporaryFolder
+  private val temporaryFolder = new TemporaryFolder()
+
+  private def createModelSet(secure: Boolean, includeUnnamedGraph: Boolean = false): IModelSet = {
     val module = ModelPlugin.createModelSetModule(getClass.getClassLoader)
     module.includeModule(new AuthModule)
+    if (includeUnnamedGraph) module.addReadableGraph(null)
     if (secure) {
       module.addBehaviour(classOf[SecureModelSetSupport])
       module.addConcept(classOf[ISecureEntity])
@@ -48,10 +60,12 @@ class KvinAccessTest {
     ms
   }
 
-  private def grant(agent: URI, modes: IReference*): Unit = {
+  private def grant(agent: URI, modes: IReference*): Unit = grantFor(model, agent, modes *)
+
+  private def grantFor(target: URI, agent: URI, modes: IReference*): Unit = {
     val em = modelSet.getMetaDataManager
     val auth = em.create(classOf[Authorization])
-    auth.setAclAccessTo(em.find(model, classOf[rdfs.Resource]))
+    auth.setAclAccessTo(em.find(target, classOf[rdfs.Resource]))
     auth.setAclAgent(em.find(agent, classOf[Agent]))
     modes.foreach(mode => auth.getAclMode.add(em.find(mode, classOf[rdfs.Class])))
   }
@@ -131,5 +145,72 @@ class KvinAccessTest {
     assertTrue(contexts.contains(model))
     assertTrue(contexts.contains(imported))
     assertFalse(contexts.contains(unrelated))
+  }
+
+  @Test
+  def fullTextSearchHandlesUnnamedGraphInRealModelClosure(): Unit = {
+    modelSet.dispose()
+    modelSet = createModelSet(secure = true, includeUnnamedGraph = true)
+    grant(reader, WEBACL.MODE_READ)
+    val imported = URIs.createURI("http://example.org/imported")
+    val secret = URIs.createURI("http://example.org/secret")
+    val unrelated = URIs.createURI("http://example.org/unrelated")
+    modelSet.createModel(imported)
+    modelSet.createModel(secret)
+    modelSet.createModel(unrelated)
+    grantFor(imported, reader, WEBACL.MODE_READ)
+    grantFor(unrelated, reader, WEBACL.MODE_READ)
+    Subject.doAs(SecurityUtil.SYSTEM_USER_SUBJECT, (() => {
+      modelSet.getModel(model, false).addImport(imported, null)
+      modelSet.getModel(model, false).addImport(secret, null)
+    }): PrivilegedAction[Unit])
+
+    val closure = KvinAccess.withImports(modelSet.getModel(model, false))
+    assertTrue(closure.contains(null))
+    assertTrue(closure.contains(model))
+    assertTrue(closure.contains(imported))
+    assertTrue(closure.contains(secret))
+    assertFalse(closure.contains(unrelated))
+
+    val config = new FtsSailConfig()
+    config.setBackend("lucene")
+    config.setIndexDir(temporaryFolder.newFolder("fts-index").toString)
+    config.setDeliveryMode("sync")
+    val sail = new FtsSailFactory().getSail(config).asInstanceOf[FtsSail]
+    sail.setBaseSail(new MemoryStore())
+    val repository = new SailRepository(sail)
+    val provider = new ContextProvider {
+      override def getContext(): URI = model
+      override def getQueriedContexts(): util.Set[URI] =
+        KvinAccess.withImports(modelSet.getModel(model, false))
+      override def getReadableContexts(): Predicate[URI] =
+        KvinAccess.readableContexts(modelSet, util.List.of(reader))
+    }
+    val resolver = new FtsFederatedServiceResolver(sail.getFederatedServiceConfig, provider)
+    repository.setFederatedServiceResolver(resolver)
+    repository.init()
+    try {
+      val connection = repository.getConnection
+      try {
+        val vf = connection.getValueFactory
+        val label = vf.createIRI("urn:label")
+        for ((name, graph) <- Seq("queried" -> model, "imported" -> imported,
+          "secret" -> secret, "unrelated" -> unrelated)) {
+          connection.add(vf.createIRI("urn:item:" + name), label, vf.createLiteral("fox"),
+            vf.createIRI(graph.toString))
+        }
+        connection.add(vf.createIRI("urn:item:unnamed"), label, vf.createLiteral("fox"))
+        val result = connection.prepareTupleQuery(
+          "PREFIX fts: <fts:> SELECT ?s WHERE { SERVICE <fts:> { ?s fts:keywords 'fox' } }").evaluate()
+        try {
+          val subjects = new util.HashSet[String]()
+          while (result.hasNext) subjects.add(result.next().getValue("s").stringValue())
+          assertEquals(util.Set.of("urn:item:queried", "urn:item:imported"), subjects)
+        } finally result.close()
+      } finally connection.close()
+    } finally {
+      resolver.shutDown()
+      repository.shutDown()
+    }
   }
 }
